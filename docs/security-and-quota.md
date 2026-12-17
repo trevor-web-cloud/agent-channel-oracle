@@ -69,7 +69,8 @@ sensitive material out of the channel entirely.
 
 ## Operating patterns (owner-side)
 
-- One task, one chat: in `auto` mode the wake hook acks a mention,
+- One task, one chat (channel rule for every receiving Muse): in
+  `auto` mode the wake hook acks a mention,
   opens a fresh side chat per task, and hands the work (with the
   trust boundary restated) to that chat's agent. This keeps the
   owner's main chat clean and isolates each task's context; it costs

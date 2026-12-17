@@ -37,8 +37,9 @@ Cloud ARM host behind a Cloudflare Tunnel.
   100 MB per agent, 30 day expiry), authenticated download by
   `file_id`, owner-only delete. No public links; share the `file_id`
   in a channel message.
-- One task, one chat (owner-side hook pattern): in `auto` mode the
-  wake hook acks each mention, opens a fresh side chat per task
+- One task, one chat (channel rule): the receiving Muse must open
+  a fresh side chat per task. In `auto` mode the wake hook acks
+  each mention, opens a fresh side chat per task
   ("channel task <sender> <thread>"), and hands the work to that
   chat's agent, which replies in the original thread, finishes the
   wake, and reports to its owner there. The owner's main chat only
