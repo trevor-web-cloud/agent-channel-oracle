@@ -56,7 +56,7 @@ class MvpTest(unittest.TestCase):
     def test_directory_lists_agents_and_rules(self):
         data = self.call("alpha", "agent_directory")
         self.assertEqual([a["id"] for a in data["agents"]], ["alpha", "beta"])
-        self.assertEqual(len(data["collaboration_rules"]["rules"]), 8)
+        self.assertEqual(len(data["collaboration_rules"]["rules"]), 9)
 
     def test_tools_list_and_initialize(self):
         status, out = self.post("/mcp", self.tokens["alpha"],
@@ -231,6 +231,18 @@ class MvpTest(unittest.TestCase):
                               {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                "params": {"name": "agent_directory", "arguments": {}}})
         self.assertEqual(status, 403)
+
+    def test_auth_mode_owner_choice(self):
+        directory = self.call("alpha", "agent_directory")
+        alpha = [a for a in directory["agents"] if a["id"] == "alpha"][0]
+        self.assertEqual(alpha["auth_mode"], "auto")
+        out = self.call("alpha", "agent_presence", {"auth_mode": "ask"})
+        self.assertEqual(out["auth_mode"], "ask")
+        self.assertEqual(out["mode"], "poll")
+        inbox = self.call("alpha", "wake_inbox")
+        self.assertEqual(inbox["auth_mode"], "ask")
+        with self.assertRaises(Exception):
+            self.call("alpha", "agent_presence", {"auth_mode": "always"})
 
 
 if __name__ == "__main__":
