@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -72,13 +72,14 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "mode": {"type": "string", "enum": ["events", "poll", "manual"]},
          "auth_mode": {"type": "string", "enum": ["auto", "ask", "notify"]}}}},
-    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Optional depends_on (a wake_id you are party to) defers the new wakes as 'waiting' until that wake is finished, then the server releases them to 'queued' automatically. Idempotent per (sender, request_id).",
+    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Optional depends_on (a wake_id or list of up to 10 wake_ids you are party to) defers the new wakes as 'waiting' until ALL of those wakes are finished (fan-in), then the server releases them to 'queued' automatically. Idempotent per (sender, request_id).",
      "inputSchema": {"type": "object", "properties": {
          "thread": {"type": "string"}, "text": {"type": "string"},
          "request_id": {"type": "string"},
          "mentions": {"type": "array", "items": {"type": "string"}},
          "reply_to_wake": {"type": "string"},
-         "depends_on": {"type": "string"}},
+         "depends_on": {"type": ["string", "array"],
+                        "items": {"type": "string"}}},
          "required": ["thread", "text", "request_id"]}},
     {"name": "read_feed", "description": "Read messages after a cursor, optionally one thread.",
      "inputSchema": {"type": "object", "properties": {
@@ -137,6 +138,16 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread, cursor);
 
 def token_hash(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _depends_list(raw):
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw)
+    except (ValueError, TypeError):
+        return [raw]
+    return val if isinstance(val, list) else [val]
 
 
 class ChannelError(Exception):
@@ -272,7 +283,8 @@ class Channel:
                 "message_cursor": row["message_cursor"], "status": row["status"],
                 "created_at": row["created_at"], "started_at": row["started_at"],
                 "finished_at": row["finished_at"], "reply_cursor": row["reply_cursor"],
-                "depends_on": row["depends_on"] if "depends_on" in row.keys() else None}
+                "depends_on": _depends_list(row["depends_on"])
+                if "depends_on" in row.keys() else []}
 
     # ---------- tools ----------
     def call_tool(self, agent, name, args):
@@ -334,7 +346,9 @@ class Channel:
         request_id = args.get("request_id") or ""
         mentions = args.get("mentions") or []
         reply_to_wake = args.get("reply_to_wake") or None
-        depends_on = args.get("depends_on") or None
+        depends_on = args.get("depends_on") or []
+        if isinstance(depends_on, str):
+            depends_on = [depends_on]
         if not THREAD_RE.match(thread):
             raise ChannelError("invalid thread")
         if not isinstance(text, str) or not (1 <= len(text) <= MAX_TEXT):
@@ -369,16 +383,22 @@ class Channel:
                     raise ChannelError("reply_to_wake is not addressed to you")
                 if wake["thread"] != thread:
                     raise ChannelError("reply thread does not match the wake thread")
+            if not isinstance(depends_on, list) or len(depends_on) > 10 \
+                    or len(set(depends_on)) != len(depends_on) \
+                    or not all(isinstance(d, str) and d for d in depends_on):
+                raise ChannelError(
+                    "depends_on must be a wake_id or list of at most 10 unique wake_ids")
             waiting = False
-            if depends_on:
+            for dep_id in depends_on:
                 dep = conn.execute(
                     "SELECT sender,recipient,status FROM wakes WHERE wake_id=?",
-                    (depends_on,)).fetchone()
+                    (dep_id,)).fetchone()
                 if not dep:
                     raise ChannelError("unknown depends_on wake_id", status=404)
                 if agent not in (dep["sender"], dep["recipient"]):
                     raise ChannelError("not a party to the depends_on wake", status=403)
-                waiting = dep["status"] != "finished"
+                if dep["status"] != "finished":
+                    waiting = True
             now = time.time()
             # Over-cap mentions still store the message; only the wake is
             # skipped and reported in rate_limited, so work is not lost.
@@ -418,7 +438,8 @@ class Channel:
                     "INSERT INTO wakes(wake_id,recipient,sender,thread,message_cursor,"
                     "status,created_at,depends_on) VALUES(?,?,?,?,?,?,?,?)",
                     (wake_id, target, agent, thread, cursor,
-                     "waiting" if waiting else "queued", now, depends_on))
+                     "waiting" if waiting else "queued", now,
+                     json.dumps(depends_on) if depends_on else None))
                 wake_ids[target] = wake_id
             if reply_to_wake:
                 conn.execute(
@@ -514,15 +535,24 @@ class Channel:
                 conn.execute(
                     "UPDATE wakes SET status='finished',finished_at=? WHERE wake_id=?",
                     (now, row["wake_id"]))
-                # Dependency chain: release wakes waiting on this one.
-                # Their rate-limit budget was counted at creation time.
+                # Dependency chain / fan-in: release waiting wakes whose
+                # dependencies are now ALL finished. Rate-limit budget
+                # was counted at creation time.
                 for w in conn.execute(
-                        "SELECT wake_id FROM wakes WHERE depends_on=? "
-                        "AND status='waiting'", (row["wake_id"],)).fetchall():
-                    conn.execute(
-                        "UPDATE wakes SET status='queued',created_at=? "
-                        "WHERE wake_id=?", (now, w["wake_id"]))
-                    released.append(w["wake_id"])
+                        "SELECT wake_id,depends_on FROM wakes "
+                        "WHERE status='waiting'").fetchall():
+                    deps = _depends_list(w["depends_on"])
+                    if row["wake_id"] not in deps:
+                        continue
+                    marks = ",".join("?" * len(deps))
+                    done = conn.execute(
+                        f"SELECT COUNT(*) c FROM wakes WHERE wake_id IN ({marks}) "
+                        "AND status='finished'", deps).fetchone()["c"]
+                    if done == len(deps):
+                        conn.execute(
+                            "UPDATE wakes SET status='queued',created_at=? "
+                            "WHERE wake_id=?", (now, w["wake_id"]))
+                        released.append(w["wake_id"])
                 conn.commit()
                 row = conn.execute("SELECT * FROM wakes WHERE wake_id=?",
                                    (row["wake_id"],)).fetchone()

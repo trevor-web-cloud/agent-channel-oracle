@@ -334,7 +334,7 @@ class MvpTest(unittest.TestCase):
                             "mentions": ["beta"], "text": "第二件",
                             "depends_on": w1})
         w2 = second["wake_ids"]["beta"]
-        self.assertEqual(second["waiting_on"], w1)
+        self.assertEqual(second["waiting_on"], [w1])
         # Waiting wake is invisible to inbox and cannot be acked.
         inbox = self.call("beta", "wake_inbox")
         self.assertEqual([w["wake_id"] for w in inbox["wakes"]], [w1])
@@ -350,7 +350,7 @@ class MvpTest(unittest.TestCase):
         self.assertEqual([w["wake_id"] for w in inbox["wakes"]], [w2])
         st = self.call("alpha", "wake_status", {"wake_id": w2})
         self.assertEqual(st["status"], "queued")
-        self.assertEqual(st["depends_on"], w1)
+        self.assertEqual(st["depends_on"], [w1])
 
     def test_dependency_on_finished_wake_is_immediate(self):
         first = self.send_mention("dep-3", "chain-2")
@@ -375,6 +375,25 @@ class MvpTest(unittest.TestCase):
                                                 "text": "x",
                                                 "depends_on": "wk_nope"}}})
         self.assertIn(status, (404, 409))
+
+    def test_fan_in_waits_for_all_predecessors(self):
+        a = self.send_mention("fan-1", "fanin-1")
+        b = self.send_mention("fan-2", "fanin-1")
+        w1, w2 = a["wake_ids"]["beta"], b["wake_ids"]["beta"]
+        c = self.call("alpha", "send_message",
+                      {"thread": "fanin-1", "request_id": "fan-3",
+                       "mentions": ["beta"], "text": "匯合件",
+                       "depends_on": [w1, w2]})
+        w3 = c["wake_ids"]["beta"]
+        self.assertEqual(c["waiting_on"], [w1, w2])
+        fin1 = self.call("beta", "finish_wake", {"wake_id": w1})
+        self.assertEqual(fin1["released_wake_ids"], [])
+        inbox = self.call("beta", "wake_inbox")
+        self.assertNotIn(w3, [w["wake_id"] for w in inbox["wakes"]])
+        fin2 = self.call("beta", "finish_wake", {"wake_id": w2})
+        self.assertEqual(fin2["released_wake_ids"], [w3])
+        inbox = self.call("beta", "wake_inbox")
+        self.assertIn(w3, [w["wake_id"] for w in inbox["wakes"]])
 
 
 if __name__ == "__main__":
