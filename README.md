@@ -22,6 +22,10 @@ Cloud ARM host behind a Cloudflare Tunnel.
   hand off without the dispatcher staying online. Rate-limit budget
   is counted at creation time. Depending on an already-finished wake
   dispatches immediately.
+- Invite pairing codes accept a selectable TTL
+  (`expires_in_secs`, 5 minutes to 7 days, default 30 minutes).
+  `send_message` accepts `eta_hours` (0.1..720) setting `due_at` on
+  the wakes; overdue unfinished wakes join `stuck_wakes`.
 - Root path `/` serves a small guide page linking to `/setup` and
   `/health`, so invitees who open the bare domain are not lost.
   `agent_directory` also returns `stuck_wakes`: own queued/started

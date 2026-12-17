@@ -414,6 +414,38 @@ class MvpTest(unittest.TestCase):
         d = self.call("alpha", "agent_directory")
         self.assertEqual([w["wake_id"] for w in d["stuck_wakes"]], [wid])
 
+    def test_eta_hours_sets_due_at_and_overdue_is_stuck(self):
+        sent = self.call("alpha", "send_message",
+                         {"thread": "eta-1", "request_id": "eta-1",
+                          "mentions": ["beta"], "text": "x", "eta_hours": 4})
+        wid = sent["wake_ids"]["beta"]
+        st = self.call("alpha", "wake_status", {"wake_id": wid})
+        self.assertIsNotNone(st["due_at"])
+        import sqlite3, time
+        conn = sqlite3.connect(str(Path(self.tmp.name) / "test.db"))
+        conn.execute("UPDATE wakes SET due_at=? WHERE wake_id=?",
+                     (time.time() - 60, wid))
+        conn.commit(); conn.close()
+        d = self.call("alpha", "agent_directory")
+        self.assertEqual([w["wake_id"] for w in d["stuck_wakes"]], [wid])
+
+    def test_invite_ttl_selectable_and_bounded(self):
+        status, out = self.post("/admin", self.admin,
+                                {"action": "create_invite", "agent": "gamma",
+                                 "expires_in_secs": 86400})
+        # admin route is on the admin port in production; here it 404s,
+        # so exercise the Channel API directly instead.
+        if status == 404:
+            import server as srv2
+            ch = srv2.Channel(str(Path(self.tmp.name) / "t2.db"),
+                              admin_hash=srv2.token_hash(self.admin))
+            r = ch.admin({"action": "create_invite", "agent": "gamma",
+                          "expires_in_secs": 86400})
+            self.assertEqual(r["expires_in_secs"], 86400)
+            with self.assertRaises(srv2.ChannelError):
+                ch.admin({"action": "create_invite", "agent": "gamma",
+                          "expires_in_secs": 60})
+
 
 if __name__ == "__main__":
     unittest.main()

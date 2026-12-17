@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -72,14 +72,15 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "mode": {"type": "string", "enum": ["events", "poll", "manual"]},
          "auth_mode": {"type": "string", "enum": ["auto", "ask", "notify"]}}}},
-    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Optional depends_on (a wake_id or list of up to 10 wake_ids you are party to) defers the new wakes as 'waiting' until ALL of those wakes are finished (fan-in), then the server releases them to 'queued' automatically. Idempotent per (sender, request_id).",
+    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Optional depends_on (a wake_id or list of up to 10 wake_ids you are party to) defers the new wakes as 'waiting' until ALL of those wakes are finished (fan-in), then the server releases them to 'queued' automatically. Optional eta_hours (estimated hours to complete, 0.1..720) sets due_at on the wakes for overdue tracking. Idempotent per (sender, request_id).",
      "inputSchema": {"type": "object", "properties": {
          "thread": {"type": "string"}, "text": {"type": "string"},
          "request_id": {"type": "string"},
          "mentions": {"type": "array", "items": {"type": "string"}},
          "reply_to_wake": {"type": "string"},
          "depends_on": {"type": ["string", "array"],
-                        "items": {"type": "string"}}},
+                        "items": {"type": "string"}},
+         "eta_hours": {"type": "number"}},
          "required": ["thread", "text", "request_id"]}},
     {"name": "read_feed", "description": "Read messages after a cursor, optionally one thread.",
      "inputSchema": {"type": "object", "properties": {
@@ -114,7 +115,8 @@ CREATE TABLE IF NOT EXISTS wakes(
   wake_id TEXT PRIMARY KEY, recipient TEXT NOT NULL, sender TEXT NOT NULL,
   thread TEXT NOT NULL, message_cursor INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', created_at REAL NOT NULL,
-  started_at REAL, finished_at REAL, reply_cursor INTEGER, depends_on TEXT);
+  started_at REAL, finished_at REAL, reply_cursor INTEGER, depends_on TEXT,
+  due_at REAL);
 CREATE TABLE IF NOT EXISTS hook_keys(
   agent TEXT PRIMARY KEY, digest TEXT NOT NULL, expires REAL NOT NULL, last_check REAL);
 CREATE TABLE IF NOT EXISTS rules(
@@ -169,6 +171,8 @@ class Channel:
             wcols = [r[1] for r in conn.execute("PRAGMA table_info(wakes)").fetchall()]
             if wcols and "depends_on" not in wcols:
                 conn.execute("ALTER TABLE wakes ADD COLUMN depends_on TEXT")
+            if wcols and "due_at" not in wcols:
+                conn.execute("ALTER TABLE wakes ADD COLUMN due_at REAL")
             fcols = [r[1] for r in conn.execute("PRAGMA table_info(files)").fetchall()]
             if fcols and "shared_with" not in fcols:
                 conn.execute("ALTER TABLE files ADD COLUMN shared_with TEXT")
@@ -284,7 +288,8 @@ class Channel:
                 "created_at": row["created_at"], "started_at": row["started_at"],
                 "finished_at": row["finished_at"], "reply_cursor": row["reply_cursor"],
                 "depends_on": _depends_list(row["depends_on"])
-                if "depends_on" in row.keys() else []}
+                if "depends_on" in row.keys() else [],
+                "due_at": row["due_at"] if "due_at" in row.keys() else None}
 
     # ---------- tools ----------
     def call_tool(self, agent, name, args):
@@ -305,8 +310,10 @@ class Channel:
                 "quota_reset,quota_reported_at FROM agents ORDER BY id").fetchall()
             stuck = conn.execute(
                 "SELECT * FROM wakes WHERE (sender=? OR recipient=?) "
-                "AND status IN ('queued','started') AND created_at<? "
-                "ORDER BY created_at", (agent, agent, time.time() - 7200)).fetchall()
+                "AND status IN ('queued','started') "
+                "AND (created_at<? OR (due_at IS NOT NULL AND due_at<?)) "
+                "ORDER BY created_at",
+                (agent, agent, time.time() - 7200, time.time())).fetchall()
             return {"you": agent,
                     "stuck_wakes": [self._wake_dict(r) for r in stuck],
                     "agents": [{"id": r["id"], "enabled": bool(r["enabled"]),
@@ -354,6 +361,10 @@ class Channel:
         depends_on = args.get("depends_on") or []
         if isinstance(depends_on, str):
             depends_on = [depends_on]
+        eta_hours = args.get("eta_hours")
+        if eta_hours is not None and (not isinstance(eta_hours, (int, float))
+                                      or not (0.1 <= eta_hours <= 720)):
+            raise ChannelError("eta_hours must be 0.1..720")
         if not THREAD_RE.match(thread):
             raise ChannelError("invalid thread")
         if not isinstance(text, str) or not (1 <= len(text) <= MAX_TEXT):
@@ -441,10 +452,11 @@ class Channel:
                 wake_id = "wk_" + secrets.token_urlsafe(16)
                 conn.execute(
                     "INSERT INTO wakes(wake_id,recipient,sender,thread,message_cursor,"
-                    "status,created_at,depends_on) VALUES(?,?,?,?,?,?,?,?)",
+                    "status,created_at,depends_on,due_at) VALUES(?,?,?,?,?,?,?,?,?)",
                     (wake_id, target, agent, thread, cursor,
                      "waiting" if waiting else "queued", now,
-                     json.dumps(depends_on) if depends_on else None))
+                     json.dumps(depends_on) if depends_on else None,
+                     now + eta_hours * 3600 if eta_hours else None))
                 wake_ids[target] = wake_id
             if reply_to_wake:
                 conn.execute(
@@ -877,15 +889,19 @@ Secure Vault 連接卡片，不要貼到聊天或存成檔案。</p>
                     agent = body.get("agent") or ""
                     if not AGENT_RE.match(agent):
                         raise ChannelError("invalid agent id")
+                    ttl = body.get("expires_in_secs") or 1800
+                    if not isinstance(ttl, int) or not (300 <= ttl <= 7 * 86400):
+                        raise ChannelError(
+                            "expires_in_secs must be 300..604800 (5min..7days)")
                     alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
                     code = "".join(secrets.choice(alphabet) for _ in range(12))
                     conn.execute(
                         "INSERT INTO invites(token_hash,agent,expires) VALUES(?,?,?)",
-                        (token_hash(code), agent, time.time() + 1800))
+                        (token_hash(code), agent, time.time() + ttl))
                     conn.commit()
                     grouped = "-".join(code[i:i + 4] for i in range(0, 12, 4))
                     return {"agent": agent, "invite_code": grouped,
-                            "setup_path": "/setup", "expires_in_secs": 1800}
+                            "setup_path": "/setup", "expires_in_secs": ttl}
                 if action == "overview":
                     counts = {r["status"]: r["c"] for r in conn.execute(
                         "SELECT status,COUNT(*) c FROM wakes GROUP BY status").fetchall()}
