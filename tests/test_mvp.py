@@ -172,7 +172,8 @@ class MvpTest(unittest.TestCase):
     def test_feed_pagination(self):
         for i in range(3):
             self.call("alpha", "send_message",
-                      {"thread": "chat", "request_id": f"c{i}", "text": f"m{i}"})
+                      {"thread": "chat", "request_id": f"c{i}",
+                       "mentions": ["beta"] if i == 0 else [], "text": f"m{i}"})
         page1 = self.call("beta", "read_feed", {"thread": "chat", "limit": 2})
         self.assertEqual(len(page1["messages"]), 2)
         self.assertIsNotNone(page1["next_cursor"])
@@ -259,7 +260,7 @@ class MvpTest(unittest.TestCase):
         payload = b"hello file transfer\x00\x01" * 100
         status, body, _ = self.raw(
             "POST", "/files", self.tokens["alpha"], payload,
-            {"X-Filename": "../../report%20final.bin",
+            {"X-Filename": "../../report%20final.bin", "X-Share": "beta",
              "Content-Type": "application/octet-stream"})
         self.assertEqual(status, 200, body)
         meta = json.loads(body)
@@ -298,6 +299,32 @@ class MvpTest(unittest.TestCase):
         status, _, _ = self.raw("GET", "/files/fl_..%2f..%2fetc",
                                 self.tokens["alpha"])
         self.assertEqual(status, 404)
+
+    def test_thread_confidentiality_and_public_threads(self):
+        self.call("alpha", "send_message",
+                  {"thread": "private-1", "request_id": "p1",
+                   "mentions": ["beta"], "text": "secret"})
+        self.call("alpha", "send_message",
+                  {"thread": "public-news", "request_id": "p2",
+                   "text": "hello all"})
+        # gamma is not enrolled here; beta is participant, alpha is sender.
+        beta_feed = self.call("beta", "read_feed", {"limit": 100})
+        threads = {m["thread"] for m in beta_feed["messages"]}
+        self.assertIn("private-1", threads)
+        self.assertIn("public-news", threads)
+
+    def test_unshared_file_not_downloadable(self):
+        status, body, _ = self.raw(
+            "POST", "/files", self.tokens["alpha"], b"private",
+            {"X-Filename": "private.txt"})
+        self.assertEqual(status, 200, body)
+        file_id = json.loads(body)["file_id"]
+        status, _, _ = self.raw("GET", f"/files/{file_id}",
+                                self.tokens["beta"])
+        self.assertEqual(status, 403)
+        status, body, _ = self.raw("GET", "/files", self.tokens["beta"])
+        self.assertNotIn(file_id,
+                         [f["file_id"] for f in json.loads(body)["files"]])
 
 
 if __name__ == "__main__":

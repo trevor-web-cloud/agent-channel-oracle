@@ -60,6 +60,27 @@ def _hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _passphrase_hash(value):
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(value.encode("utf-8"), salt=salt,
+                            n=16384, r=8, p=1, dklen=32)
+    return "scrypt$16384$8$1$" + salt.hex() + "$" + digest.hex()
+
+
+def _passphrase_ok(value, stored):
+    if stored.startswith("scrypt$"):
+        try:
+            _, n, r, pp, salt, digest = stored.split("$")
+            calc = hashlib.scrypt(value.encode("utf-8"),
+                                  salt=bytes.fromhex(salt),
+                                  n=int(n), r=int(r), p=int(pp), dklen=32)
+            return hmac.compare_digest(calc.hex(), digest)
+        except (ValueError, MemoryError):
+            return False
+    # Legacy unsalted SHA-256; caller migrates on successful login.
+    return hmac.compare_digest(_hash(value), stored)
+
+
 class OAuth:
     def __init__(self, channel, public_url):
         self.channel = channel
@@ -106,6 +127,15 @@ class OAuth:
             if uri not in ALLOWED_REDIRECTS:
                 return 400, {"error": "invalid_redirect_uri",
                              "error_description": "redirect_uri not allowlisted"}
+        conn0 = self.channel._conn()
+        try:
+            count = conn0.execute(
+                "SELECT COUNT(*) c FROM oauth_clients").fetchone()["c"]
+        finally:
+            conn0.close()
+        if count >= 100:
+            return 429, {"error": "too_many_clients",
+                         "error_description": "client registration cap reached"}
         method = body.get("token_endpoint_auth_method") or "none"
         if method not in ("none", "client_secret_post"):
             return 400, {"error": "invalid_client_metadata"}
@@ -204,12 +234,15 @@ class OAuth:
             row = conn.execute(
                 "SELECT token_hash,enabled FROM agents WHERE id=?", (agent,)).fetchone()
             if row:
-                if not row["enabled"] or not hmac.compare_digest(
-                        _hash(passphrase), row["token_hash"]):
+                if not row["enabled"] or not _passphrase_ok(
+                        passphrase, row["token_hash"]):
                     conn.execute("INSERT INTO auth_attempts(agent,ip,ts) VALUES(?,?,?)",
                                  (agent, ip, now))
                     conn.commit()
                     return 401, "text/plain", "agent id or passphrase incorrect"
+                if not row["token_hash"].startswith("scrypt$"):
+                    conn.execute("UPDATE agents SET token_hash=? WHERE id=?",
+                                 (_passphrase_hash(passphrase), agent))
             else:
                 # New agents are invite-only: a valid pairing code bound to
                 # this agent id is required, closing public registration.
@@ -225,7 +258,7 @@ class OAuth:
                         "new agents need a valid invite pairing code from the channel owner"
                 conn.execute(
                     "INSERT INTO agents(id,token_hash,enabled,mode,created_at,allow_bearer)"
-                    " VALUES(?,?,1,'poll',?,0)", (agent, _hash(passphrase), now))
+                    " VALUES(?,?,1,'poll',?,0)", (agent, _passphrase_hash(passphrase), now))
                 conn.execute("UPDATE invites SET used=1 WHERE token_hash=?",
                              (_hash(invite_code),))
             conn.execute("DELETE FROM oauth_pending WHERE nonce=?", (nonce,))

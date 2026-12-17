@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS files(
   file_id TEXT PRIMARY KEY, owner TEXT NOT NULL, filename TEXT NOT NULL,
   size INTEGER NOT NULL, sha256 TEXT NOT NULL,
   created_at REAL NOT NULL, expires_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS thread_participants(
+  thread TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY(thread, agent));
 CREATE INDEX IF NOT EXISTS idx_wakes_recipient ON wakes(recipient, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread, cursor);
 """
@@ -152,10 +154,24 @@ class Channel:
         conn = self._conn()
         try:
             conn.executescript(SCHEMA)
+            fcols = [r[1] for r in conn.execute("PRAGMA table_info(files)").fetchall()]
+            if fcols and "shared_with" not in fcols:
+                conn.execute("ALTER TABLE files ADD COLUMN shared_with TEXT")
+            for r in conn.execute("SELECT thread,sender,mentions FROM messages").fetchall():
+                people = {r["sender"]} | set(json.loads(r["mentions"] or "[]"))
+                for person in people:
+                    conn.execute("INSERT OR IGNORE INTO thread_participants"
+                                 "(thread,agent) VALUES(?,?)", (r["thread"], person))
+            try:
+                os.chmod(db_path, 0o600)
+            except OSError:
+                pass
             cols = [r[1] for r in conn.execute("PRAGMA table_info(agents)").fetchall()]
             if "allow_bearer" not in cols:
                 conn.execute("ALTER TABLE agents ADD COLUMN allow_bearer "
                              "INTEGER NOT NULL DEFAULT 1")
+            if "key_expires_at" not in cols:
+                conn.execute("ALTER TABLE agents ADD COLUMN key_expires_at REAL")
             if "auth_mode" not in cols:
                 conn.execute("ALTER TABLE agents ADD COLUMN auth_mode "
                              "TEXT NOT NULL DEFAULT 'auto'")
@@ -198,7 +214,8 @@ class Channel:
         try:
             row = conn.execute(
                 "SELECT id,last_seen FROM agents WHERE token_hash=? AND enabled=1 "
-                "AND allow_bearer=1", (digest,)).fetchone()
+                "AND allow_bearer=1 AND (key_expires_at IS NULL "
+                "OR key_expires_at>?)", (digest, time.time())).fetchone()
             if row:
                 if not row["last_seen"] or row["last_seen"] < time.time() - 60:
                     conn.execute("UPDATE agents SET last_seen=? WHERE id=?",
@@ -267,12 +284,13 @@ class Channel:
         conn = self._conn()
         try:
             rows = conn.execute(
-                "SELECT id,enabled,mode,auth_mode,last_seen,quota_remaining,"
+                "SELECT id,enabled,mode,auth_mode,last_seen,key_expires_at,quota_remaining,"
                 "quota_reset,quota_reported_at FROM agents ORDER BY id").fetchall()
             return {"you": agent,
                     "agents": [{"id": r["id"], "enabled": bool(r["enabled"]),
                                 "mode": r["mode"], "auth_mode": r["auth_mode"],
                                 "last_seen": r["last_seen"],
+                                "key_expires_at": r["key_expires_at"],
                                 "quota_remaining": r["quota_remaining"],
                                 "quota_reset": r["quota_reset"],
                                 "quota_reported_at": r["quota_reported_at"]}
@@ -372,6 +390,9 @@ class Channel:
                 "reply_to_wake,created_at) VALUES(?,?,?,?,?,?,?)",
                 (thread, agent, text, json.dumps(mentions), request_id, reply_to_wake, now))
             cursor = cur.lastrowid
+            for person in {agent} | set(mentions):
+                conn.execute("INSERT OR IGNORE INTO thread_participants"
+                             "(thread,agent) VALUES(?,?)", (thread, person))
             wake_ids = {}
             for target in mentions:
                 if target in rate_limited:
@@ -402,14 +423,18 @@ class Channel:
             raise ChannelError("after_cursor must be a non-negative integer")
         conn = self._conn()
         try:
+            visible = ("(thread LIKE 'public-%' OR thread IN "
+                       "(SELECT thread FROM thread_participants WHERE agent=?))")
             if thread:
                 rows = conn.execute(
-                    "SELECT * FROM messages WHERE cursor>? AND thread=? "
-                    "ORDER BY cursor LIMIT ?", (after, thread, limit + 1)).fetchall()
+                    f"SELECT * FROM messages WHERE cursor>? AND thread=? AND {visible} "
+                    "ORDER BY cursor LIMIT ?",
+                    (after, thread, agent, limit + 1)).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM messages WHERE cursor>? ORDER BY cursor LIMIT ?",
-                    (after, limit + 1)).fetchall()
+                    f"SELECT * FROM messages WHERE cursor>? AND {visible} "
+                    "ORDER BY cursor LIMIT ?",
+                    (after, agent, limit + 1)).fetchall()
             page = rows[:limit]
             return {"messages": [
                         {"cursor": r["cursor"], "thread": r["thread"], "sender": r["sender"],
@@ -578,7 +603,7 @@ class Channel:
                 "sha256": r["sha256"], "created_at": r["created_at"],
                 "expires_at": r["expires_at"]}
 
-    def upload_file(self, agent, filename, data):
+    def upload_file(self, agent, filename, data, shared_with=None):
         if not data:
             raise ChannelError("empty file")
         if len(data) > MAX_FILE_BYTES:
@@ -602,30 +627,35 @@ class Channel:
                 os.chmod(path, 0o600)
                 now = time.time()
                 digest = hashlib.sha256(data).hexdigest()
+                shared = [a for a in (shared_with or [])
+                          if AGENT_RE.match(a or "")]
                 conn.execute(
                     "INSERT INTO files(file_id,owner,filename,size,sha256,"
-                    "created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
+                    "created_at,expires_at,shared_with) VALUES(?,?,?,?,?,?,?,?)",
                     (file_id, agent, name, len(data), digest, now,
-                     now + FILE_TTL_SECONDS))
+                     now + FILE_TTL_SECONDS, json.dumps(shared)))
                 conn.commit()
             return {"file_id": file_id, "owner": agent, "filename": name,
-                    "size": len(data), "sha256": digest,
+                    "size": len(data), "sha256": digest, "shared_with": shared,
                     "expires_at": now + FILE_TTL_SECONDS}
         finally:
             conn.close()
 
-    def list_files(self):
+    def list_files(self, agent=None):
         conn = self._conn()
         try:
             with self.lock:
                 self._purge_expired_files(conn)
             rows = conn.execute(
                 "SELECT * FROM files ORDER BY created_at DESC LIMIT 100").fetchall()
-            return {"files": [self._file_dict(r) for r in rows]}
+            visible = [r for r in rows if agent is None
+                       or r["owner"] == agent or r["shared_with"] is None
+                       or agent in json.loads(r["shared_with"] or "[]")]
+            return {"files": [self._file_dict(r) for r in visible]}
         finally:
             conn.close()
 
-    def get_file(self, file_id):
+    def get_file(self, file_id, agent=None):
         if not FILE_ID_RE.match(file_id or ""):
             raise ChannelError("invalid file id", status=404)
         conn = self._conn()
@@ -636,6 +666,10 @@ class Channel:
                                (file_id,)).fetchone()
             if not row:
                 raise ChannelError("unknown file", status=404)
+            if agent is not None and row["owner"] != agent \
+                    and row["shared_with"] is not None \
+                    and agent not in json.loads(row["shared_with"] or "[]"):
+                raise ChannelError("file not shared with you", status=403)
             path = os.path.join(self.files_dir, file_id)
             if not os.path.isfile(path):
                 raise ChannelError("file data missing", status=404)
@@ -699,10 +733,12 @@ Secure Vault 連接卡片，不要貼到聊天或存成檔案。</p>
                     return 400, "配對碼不正確、已失效或已使用，請向主人索取新的配對碼。"
                 raw_key = secrets.token_urlsafe(40)
                 conn.execute(
-                    "INSERT INTO agents(id,token_hash,enabled,mode,created_at,allow_bearer)"
-                    " VALUES(?,?,1,'poll',?,1) ON CONFLICT(id) DO UPDATE SET "
-                    "token_hash=excluded.token_hash,enabled=1,allow_bearer=1",
-                    (agent, token_hash(raw_key), now))
+                    "INSERT INTO agents(id,token_hash,enabled,mode,created_at,"
+                    "allow_bearer,key_expires_at)"
+                    " VALUES(?,?,1,'poll',?,1,?) ON CONFLICT(id) DO UPDATE SET "
+                    "token_hash=excluded.token_hash,enabled=1,allow_bearer=1,"
+                    "key_expires_at=excluded.key_expires_at",
+                    (agent, token_hash(raw_key), now, now + 365 * 86400))
                 conn.execute("UPDATE invites SET used=1 WHERE token_hash=?",
                              (token_hash(normalized),))
                 conn.commit()
@@ -873,9 +909,9 @@ def make_handler(channel, admin_enabled=True):
                 if not agent:
                     self._send(401, {"error": "unauthorized"})
                 elif path == "/files":
-                    self._send(200, channel.list_files())
+                    self._send(200, channel.list_files(agent))
                 else:
-                    meta, fpath = channel.get_file(path[len("/files/"):])
+                    meta, fpath = channel.get_file(path[len("/files/"):], agent)
                     with open(fpath, "rb") as fh:
                         data = fh.read()
                     self.send_response(200)
@@ -896,6 +932,27 @@ def make_handler(channel, admin_enabled=True):
                 self._send_raw(status, ctype, body)
             else:
                 self._send(404, {"error": "no such route"})
+
+        _ip_hits = {}
+
+        def _ip_limited(self):
+            ip = self.headers.get("Cf-Connecting-IP") or self.client_address[0]
+            now = time.time()
+            hits = [t for t in self._ip_hits.get(ip, []) if t > now - 60]
+            hits.append(now)
+            self._ip_hits[ip] = hits
+            return len(hits) > 600
+
+        def do_HEAD(self):
+            if urllib.parse.urlparse(self.path).path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
         def do_GET(self):
             try:
@@ -923,6 +980,9 @@ def make_handler(channel, admin_enabled=True):
 
         def do_POST(self):
             try:
+                if self._ip_limited():
+                    self.close_connection = True
+                    return self._send(429, {"error": "rate limited"})
                 self._read_raw()
                 oauth = channel.oauth
                 if self.path == "/setup":
@@ -967,8 +1027,11 @@ def make_handler(channel, admin_enabled=True):
                         return self._send(401, {"error": "unauthorized"})
                     filename = urllib.parse.unquote(
                         self.headers.get("X-Filename") or "file")
+                    shared = [a.strip() for a in
+                              (self.headers.get("X-Share") or "").split(",")
+                              if a.strip()]
                     return self._send(200, channel.upload_file(
-                        agent, filename, self._raw_body))
+                        agent, filename, self._raw_body, shared))
                 if self.path != "/mcp":
                     return self._send(404, {"error": "no such route"})
                 body = self._body()
