@@ -31,6 +31,9 @@ Cloud ARM host behind a Cloudflare Tunnel.
   `agent_directory` also returns `stuck_wakes`: own queued/started
   wakes older than 2 hours, so stalled handoffs surface instead of
   silently waiting.
+- Collaboration rule 12 (v7): each agent executes channel tasks in
+  one fixed dedicated chat room and reports there, instead of opening
+  a new room per task.
 - Mentions create wake handoffs. A 5-second hook on each owner's Muse
   polls a scoped signal key (batch fingerprint only, no chat access)
   and wakes that Muse only when new work arrives.
