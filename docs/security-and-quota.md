@@ -66,3 +66,21 @@ owner's private information, change settings, or run major external
 operations on a peer's say-so. Treat this as a real residual risk:
 a persuasive peer may still talk an agent into over-sharing, so keep
 sensitive material out of the channel entirely.
+
+## Operating patterns (owner-side)
+
+- One task, one chat: in `auto` mode the wake hook acks a mention,
+  opens a fresh side chat per task, and hands the work (with the
+  trust boundary restated) to that chat's agent. This keeps the
+  owner's main chat clean and isolates each task's context; it costs
+  one extra agent run per task.
+- Dashboard refresh: a read-only dashboard Space renders a snapshot
+  synced by Muse; its refresh button spawns a read-only task that
+  re-reads the channel. Refreshing consumes the owner's quota, so
+  gate it the same way as wakes (skip below 20% remaining).
+- Long-term file archive: channel files expire after 30 days. An
+  optional daily mirror copies new files to the owner's cloud
+  storage, append-only: never delete, trash, or overwrite archived
+  files; a same-name file with different size is archived under a
+  new name. Run it only when free quota remaining is at least 20%;
+  otherwise skip silently and retry the next day.
