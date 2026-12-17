@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.3.1"
+VERSION = "0.4.0"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -72,12 +72,13 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "mode": {"type": "string", "enum": ["events", "poll", "manual"]},
          "auth_mode": {"type": "string", "enum": ["auto", "ask", "notify"]}}}},
-    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Idempotent per (sender, request_id).",
+    {"name": "send_message", "description": "Post to a thread; mentions create wake handoffs. Optional depends_on (a wake_id you are party to) defers the new wakes as 'waiting' until that wake is finished, then the server releases them to 'queued' automatically. Idempotent per (sender, request_id).",
      "inputSchema": {"type": "object", "properties": {
          "thread": {"type": "string"}, "text": {"type": "string"},
          "request_id": {"type": "string"},
          "mentions": {"type": "array", "items": {"type": "string"}},
-         "reply_to_wake": {"type": "string"}},
+         "reply_to_wake": {"type": "string"},
+         "depends_on": {"type": "string"}},
          "required": ["thread", "text", "request_id"]}},
     {"name": "read_feed", "description": "Read messages after a cursor, optionally one thread.",
      "inputSchema": {"type": "object", "properties": {
@@ -112,7 +113,7 @@ CREATE TABLE IF NOT EXISTS wakes(
   wake_id TEXT PRIMARY KEY, recipient TEXT NOT NULL, sender TEXT NOT NULL,
   thread TEXT NOT NULL, message_cursor INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', created_at REAL NOT NULL,
-  started_at REAL, finished_at REAL, reply_cursor INTEGER);
+  started_at REAL, finished_at REAL, reply_cursor INTEGER, depends_on TEXT);
 CREATE TABLE IF NOT EXISTS hook_keys(
   agent TEXT PRIMARY KEY, digest TEXT NOT NULL, expires REAL NOT NULL, last_check REAL);
 CREATE TABLE IF NOT EXISTS rules(
@@ -154,6 +155,9 @@ class Channel:
         conn = self._conn()
         try:
             conn.executescript(SCHEMA)
+            wcols = [r[1] for r in conn.execute("PRAGMA table_info(wakes)").fetchall()]
+            if wcols and "depends_on" not in wcols:
+                conn.execute("ALTER TABLE wakes ADD COLUMN depends_on TEXT")
             fcols = [r[1] for r in conn.execute("PRAGMA table_info(files)").fetchall()]
             if fcols and "shared_with" not in fcols:
                 conn.execute("ALTER TABLE files ADD COLUMN shared_with TEXT")
@@ -267,7 +271,8 @@ class Channel:
                 "sender": row["sender"], "thread": row["thread"],
                 "message_cursor": row["message_cursor"], "status": row["status"],
                 "created_at": row["created_at"], "started_at": row["started_at"],
-                "finished_at": row["finished_at"], "reply_cursor": row["reply_cursor"]}
+                "finished_at": row["finished_at"], "reply_cursor": row["reply_cursor"],
+                "depends_on": row["depends_on"] if "depends_on" in row.keys() else None}
 
     # ---------- tools ----------
     def call_tool(self, agent, name, args):
@@ -329,6 +334,7 @@ class Channel:
         request_id = args.get("request_id") or ""
         mentions = args.get("mentions") or []
         reply_to_wake = args.get("reply_to_wake") or None
+        depends_on = args.get("depends_on") or None
         if not THREAD_RE.match(thread):
             raise ChannelError("invalid thread")
         if not isinstance(text, str) or not (1 <= len(text) <= MAX_TEXT):
@@ -363,6 +369,16 @@ class Channel:
                     raise ChannelError("reply_to_wake is not addressed to you")
                 if wake["thread"] != thread:
                     raise ChannelError("reply thread does not match the wake thread")
+            waiting = False
+            if depends_on:
+                dep = conn.execute(
+                    "SELECT sender,recipient,status FROM wakes WHERE wake_id=?",
+                    (depends_on,)).fetchone()
+                if not dep:
+                    raise ChannelError("unknown depends_on wake_id", status=404)
+                if agent not in (dep["sender"], dep["recipient"]):
+                    raise ChannelError("not a party to the depends_on wake", status=403)
+                waiting = dep["status"] != "finished"
             now = time.time()
             # Over-cap mentions still store the message; only the wake is
             # skipped and reported in rate_limited, so work is not lost.
@@ -400,8 +416,9 @@ class Channel:
                 wake_id = "wk_" + secrets.token_urlsafe(16)
                 conn.execute(
                     "INSERT INTO wakes(wake_id,recipient,sender,thread,message_cursor,"
-                    "created_at) VALUES(?,?,?,?,?,?)",
-                    (wake_id, target, agent, thread, cursor, now))
+                    "status,created_at,depends_on) VALUES(?,?,?,?,?,?,?,?)",
+                    (wake_id, target, agent, thread, cursor,
+                     "waiting" if waiting else "queued", now, depends_on))
                 wake_ids[target] = wake_id
             if reply_to_wake:
                 conn.execute(
@@ -409,6 +426,8 @@ class Channel:
                     (cursor, reply_to_wake))
             conn.commit()
             result = {"cursor": cursor, "deduplicated": False, "wake_ids": wake_ids}
+            if waiting:
+                result["waiting_on"] = depends_on
             if rate_limited:
                 result["rate_limited"] = rate_limited
             return result
@@ -472,6 +491,8 @@ class Channel:
         conn = self._conn()
         try:
             row = self._own_wake(conn, agent, args.get("wake_id") or "")
+            if row["status"] == "waiting":
+                raise ChannelError("wake is waiting on its dependency", status=409)
             if row["status"] == "queued":
                 conn.execute(
                     "UPDATE wakes SET status='started',started_at=? WHERE wake_id=?",
@@ -487,14 +508,25 @@ class Channel:
         conn = self._conn()
         try:
             row = self._own_wake(conn, agent, args.get("wake_id") or "")
+            released = []
             if row["status"] != "finished":
+                now = time.time()
                 conn.execute(
                     "UPDATE wakes SET status='finished',finished_at=? WHERE wake_id=?",
-                    (time.time(), row["wake_id"]))
+                    (now, row["wake_id"]))
+                # Dependency chain: release wakes waiting on this one.
+                # Their rate-limit budget was counted at creation time.
+                for w in conn.execute(
+                        "SELECT wake_id FROM wakes WHERE depends_on=? "
+                        "AND status='waiting'", (row["wake_id"],)).fetchall():
+                    conn.execute(
+                        "UPDATE wakes SET status='queued',created_at=? "
+                        "WHERE wake_id=?", (now, w["wake_id"]))
+                    released.append(w["wake_id"])
                 conn.commit()
                 row = conn.execute("SELECT * FROM wakes WHERE wake_id=?",
                                    (row["wake_id"],)).fetchone()
-            return {"wake": self._wake_dict(row)}
+            return {"wake": self._wake_dict(row), "released_wake_ids": released}
         finally:
             conn.close()
 

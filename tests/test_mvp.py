@@ -326,6 +326,56 @@ class MvpTest(unittest.TestCase):
         self.assertNotIn(file_id,
                          [f["file_id"] for f in json.loads(body)["files"]])
 
+    def test_dependency_chain_releases_on_finish(self):
+        first = self.send_mention("dep-1", "chain-1")
+        w1 = first["wake_ids"]["beta"]
+        second = self.call("alpha", "send_message",
+                           {"thread": "chain-1", "request_id": "dep-2",
+                            "mentions": ["beta"], "text": "第二件",
+                            "depends_on": w1})
+        w2 = second["wake_ids"]["beta"]
+        self.assertEqual(second["waiting_on"], w1)
+        # Waiting wake is invisible to inbox and cannot be acked.
+        inbox = self.call("beta", "wake_inbox")
+        self.assertEqual([w["wake_id"] for w in inbox["wakes"]], [w1])
+        status, out = self.post("/mcp", self.tokens["beta"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "ack_wake",
+                                            "arguments": {"wake_id": w2}}})
+        self.assertIn(status, (404, 409))
+        self.call("beta", "ack_wake", {"wake_id": w1})
+        fin = self.call("beta", "finish_wake", {"wake_id": w1})
+        self.assertEqual(fin["released_wake_ids"], [w2])
+        inbox = self.call("beta", "wake_inbox")
+        self.assertEqual([w["wake_id"] for w in inbox["wakes"]], [w2])
+        st = self.call("alpha", "wake_status", {"wake_id": w2})
+        self.assertEqual(st["status"], "queued")
+        self.assertEqual(st["depends_on"], w1)
+
+    def test_dependency_on_finished_wake_is_immediate(self):
+        first = self.send_mention("dep-3", "chain-2")
+        w1 = first["wake_ids"]["beta"]
+        self.call("beta", "finish_wake", {"wake_id": w1})
+        second = self.call("alpha", "send_message",
+                           {"thread": "chain-2", "request_id": "dep-4",
+                            "mentions": ["beta"], "text": "直接派",
+                            "depends_on": w1})
+        self.assertNotIn("waiting_on", second)
+        inbox = self.call("beta", "wake_inbox")
+        self.assertEqual(len(inbox["wakes"]), 1)
+
+    def test_dependency_rejects_unknown_and_non_party(self):
+        status, out = self.post("/mcp", self.tokens["alpha"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "send_message",
+                                            "arguments": {
+                                                "thread": "chain-3",
+                                                "request_id": "dep-5",
+                                                "mentions": ["beta"],
+                                                "text": "x",
+                                                "depends_on": "wk_nope"}}})
+        self.assertIn(status, (404, 409))
+
 
 if __name__ == "__main__":
     unittest.main()
