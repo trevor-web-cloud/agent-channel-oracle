@@ -244,6 +244,61 @@ class MvpTest(unittest.TestCase):
         with self.assertRaises(Exception):
             self.call("alpha", "agent_presence", {"auth_mode": "always"})
 
+    def raw(self, method, path, token=None, data=None, headers=None):
+        req = urllib.request.Request(self.base + path, data=data, method=method,
+                                     headers=headers or {})
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, resp.read(), resp.headers
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read(), exc.headers
+
+    def test_file_transfer_roundtrip_and_permissions(self):
+        payload = b"hello file transfer\x00\x01" * 100
+        status, body, _ = self.raw(
+            "POST", "/files", self.tokens["alpha"], payload,
+            {"X-Filename": "../../report%20final.bin",
+             "Content-Type": "application/octet-stream"})
+        self.assertEqual(status, 200, body)
+        meta = json.loads(body)
+        self.assertEqual(meta["filename"], "report final.bin")
+        self.assertEqual(meta["size"], len(payload))
+        file_id = meta["file_id"]
+        # Another enrolled agent can download; bytes and hash match.
+        status, data, headers = self.raw("GET", f"/files/{file_id}",
+                                         self.tokens["beta"])
+        self.assertEqual(status, 200)
+        self.assertEqual(data, payload)
+        self.assertIn("attachment", headers.get("Content-Disposition", ""))
+        # Unauthenticated and signal-style access denied.
+        status, _, _ = self.raw("GET", f"/files/{file_id}")
+        self.assertEqual(status, 401)
+        status, _, _ = self.raw("POST", "/files", None, b"x")
+        self.assertEqual(status, 401)
+        # Listing shows metadata only.
+        status, body, _ = self.raw("GET", "/files", self.tokens["beta"])
+        listing = json.loads(body)["files"]
+        self.assertEqual([f["file_id"] for f in listing], [file_id])
+        # Only owner can delete.
+        status, _, _ = self.raw("DELETE", f"/files/{file_id}",
+                                self.tokens["beta"])
+        self.assertEqual(status, 403)
+        status, body, _ = self.raw("DELETE", f"/files/{file_id}",
+                                   self.tokens["alpha"])
+        self.assertEqual(status, 200, body)
+        status, _, _ = self.raw("GET", f"/files/{file_id}",
+                                self.tokens["alpha"])
+        self.assertEqual(status, 404)
+
+    def test_file_transfer_rejects_empty_and_traversal_id(self):
+        status, _, _ = self.raw("POST", "/files", self.tokens["alpha"], b"")
+        self.assertEqual(status, 400)
+        status, _, _ = self.raw("GET", "/files/fl_..%2f..%2fetc",
+                                self.tokens["alpha"])
+        self.assertEqual(status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

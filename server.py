@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -41,6 +41,10 @@ WAKE_PER_THREAD_HOUR = 12
 WAKE_RECIPIENT_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_HOUR", "6"))
 WAKE_RECIPIENT_DAY = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_DAY", "30"))
 WAKE_PAIR_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_PAIR_HOUR", "3"))
+MAX_FILE_BYTES = int(os.environ.get("AGENT_CHANNEL_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
+FILE_QUOTA_BYTES = int(os.environ.get("AGENT_CHANNEL_FILE_QUOTA_BYTES", str(100 * 1024 * 1024)))
+FILE_TTL_SECONDS = int(os.environ.get("AGENT_CHANNEL_FILE_TTL_DAYS", "30")) * 86400
+FILE_ID_RE = re.compile(r"^fl_[A-Za-z0-9_-]{16,64}$")
 AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
 THREAD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 
@@ -119,6 +123,10 @@ CREATE TABLE IF NOT EXISTS auth_attempts(
 CREATE TABLE IF NOT EXISTS invites(
   token_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, expires REAL NOT NULL,
   used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS files(
+  file_id TEXT PRIMARY KEY, owner TEXT NOT NULL, filename TEXT NOT NULL,
+  size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+  created_at REAL NOT NULL, expires_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_wakes_recipient ON wakes(recipient, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread, cursor);
 """
@@ -137,6 +145,8 @@ class ChannelError(Exception):
 class Channel:
     def __init__(self, db_path, admin_hash=None, seed_agents=None, public_url=None):
         self.db_path = db_path
+        self.files_dir = os.path.join(
+            os.path.dirname(os.path.abspath(db_path)), "files")
         self.admin_hash = admin_hash or ""
         self.lock = threading.RLock()
         conn = self._conn()
@@ -548,6 +558,108 @@ class Channel:
         finally:
             conn.close()
 
+    # ---------- file transfer (enrolled agents only) ----------
+    def _purge_expired_files(self, conn):
+        rows = conn.execute("SELECT file_id FROM files WHERE expires_at<?",
+                            (time.time(),)).fetchall()
+        for r in rows:
+            try:
+                os.unlink(os.path.join(self.files_dir, r["file_id"]))
+            except OSError:
+                pass
+            conn.execute("DELETE FROM files WHERE file_id=?", (r["file_id"],))
+        if rows:
+            conn.commit()
+
+    @staticmethod
+    def _file_dict(r):
+        return {"file_id": r["file_id"], "owner": r["owner"],
+                "filename": r["filename"], "size": r["size"],
+                "sha256": r["sha256"], "created_at": r["created_at"],
+                "expires_at": r["expires_at"]}
+
+    def upload_file(self, agent, filename, data):
+        if not data:
+            raise ChannelError("empty file")
+        if len(data) > MAX_FILE_BYTES:
+            raise ChannelError("file too large", status=413)
+        name = os.path.basename((filename or "file").strip())[:128] or "file"
+        name = "".join(c for c in name if c.isprintable() and c not in '"\\')
+        conn = self._conn()
+        try:
+            with self.lock:
+                self._purge_expired_files(conn)
+                used = conn.execute(
+                    "SELECT COALESCE(SUM(size),0) s FROM files WHERE owner=?",
+                    (agent,)).fetchone()["s"]
+                if used + len(data) > FILE_QUOTA_BYTES:
+                    raise ChannelError("file quota exceeded", status=413)
+                file_id = "fl_" + secrets.token_urlsafe(18)
+                os.makedirs(self.files_dir, exist_ok=True)
+                path = os.path.join(self.files_dir, file_id)
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                os.chmod(path, 0o600)
+                now = time.time()
+                digest = hashlib.sha256(data).hexdigest()
+                conn.execute(
+                    "INSERT INTO files(file_id,owner,filename,size,sha256,"
+                    "created_at,expires_at) VALUES(?,?,?,?,?,?,?)",
+                    (file_id, agent, name, len(data), digest, now,
+                     now + FILE_TTL_SECONDS))
+                conn.commit()
+            return {"file_id": file_id, "owner": agent, "filename": name,
+                    "size": len(data), "sha256": digest,
+                    "expires_at": now + FILE_TTL_SECONDS}
+        finally:
+            conn.close()
+
+    def list_files(self):
+        conn = self._conn()
+        try:
+            with self.lock:
+                self._purge_expired_files(conn)
+            rows = conn.execute(
+                "SELECT * FROM files ORDER BY created_at DESC LIMIT 100").fetchall()
+            return {"files": [self._file_dict(r) for r in rows]}
+        finally:
+            conn.close()
+
+    def get_file(self, file_id):
+        if not FILE_ID_RE.match(file_id or ""):
+            raise ChannelError("invalid file id", status=404)
+        conn = self._conn()
+        try:
+            with self.lock:
+                self._purge_expired_files(conn)
+            row = conn.execute("SELECT * FROM files WHERE file_id=?",
+                               (file_id,)).fetchone()
+            if not row:
+                raise ChannelError("unknown file", status=404)
+            path = os.path.join(self.files_dir, file_id)
+            if not os.path.isfile(path):
+                raise ChannelError("file data missing", status=404)
+            return self._file_dict(row), path
+        finally:
+            conn.close()
+
+    def delete_file(self, agent, file_id):
+        meta, path = self.get_file(file_id)
+        if meta["owner"] != agent:
+            raise ChannelError("only the owner can delete", status=403)
+        conn = self._conn()
+        try:
+            with self.lock:
+                conn.execute("DELETE FROM files WHERE file_id=?", (file_id,))
+                conn.commit()
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            return {"deleted": file_id}
+        finally:
+            conn.close()
+
     # ---------- one-time setup (pairing code, no token in URL) ----------
     def setup_page(self):
         return 200, """<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
@@ -710,7 +822,9 @@ def make_handler(channel, admin_enabled=True):
             # leftover bytes corrupt the next request on a kept-alive
             # origin connection (observed through Cloudflare Tunnel).
             length = int(self.headers.get("Content-Length") or 0)
-            if length > MAX_BODY:
+            limit = MAX_FILE_BYTES if (self.command == "POST"
+                                       and urllib.parse.urlparse(self.path).path == "/files") else MAX_BODY
+            if length > limit:
                 self.close_connection = True
                 raise ChannelError("body too large", status=413)
             self._raw_body = self.rfile.read(length) if length else b""
@@ -744,7 +858,7 @@ def make_handler(channel, admin_enabled=True):
             if data:
                 self.wfile.write(data)
 
-        def do_GET(self):
+        def _do_get(self):
             path = urllib.parse.urlparse(self.path).path
             oauth = channel.oauth
             if path == "/health":
@@ -754,6 +868,25 @@ def make_handler(channel, admin_enabled=True):
                 self._send(200, oauth.protected_resource())
             elif oauth and path == "/.well-known/oauth-authorization-server":
                 self._send(200, oauth.authorization_server())
+            elif path == "/files" or path.startswith("/files/"):
+                agent = channel.authenticate(self._bearer())
+                if not agent:
+                    self._send(401, {"error": "unauthorized"})
+                elif path == "/files":
+                    self._send(200, channel.list_files())
+                else:
+                    meta, fpath = channel.get_file(path[len("/files/"):])
+                    with open(fpath, "rb") as fh:
+                        data = fh.read()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Disposition",
+                                     f'attachment; filename="{meta["filename"]}"')
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
             elif path == "/setup":
                 status, page = channel.setup_page()
                 self._send_raw(status, "text/html; charset=utf-8", page)
@@ -763,6 +896,30 @@ def make_handler(channel, admin_enabled=True):
                 self._send_raw(status, ctype, body)
             else:
                 self._send(404, {"error": "no such route"})
+
+        def do_GET(self):
+            try:
+                self._do_get()
+            except ChannelError as exc:
+                self._send(exc.status, {"error": str(exc)})
+            except Exception:
+                self._send(500, {"error": "internal error"})
+
+        def do_DELETE(self):
+            try:
+                self._read_raw()
+                path = urllib.parse.urlparse(self.path).path
+                if not path.startswith("/files/"):
+                    return self._send(404, {"error": "no such route"})
+                agent = channel.authenticate(self._bearer())
+                if not agent:
+                    return self._send(401, {"error": "unauthorized"})
+                return self._send(200, channel.delete_file(
+                    agent, path[len("/files/"):]))
+            except ChannelError as exc:
+                self._send(exc.status, {"error": str(exc)})
+            except Exception:
+                self._send(500, {"error": "internal error"})
 
         def do_POST(self):
             try:
@@ -804,6 +961,14 @@ def make_handler(channel, admin_enabled=True):
                     if not channel.authenticate_admin(self._bearer()):
                         return self._send(401, {"error": "owner only"})
                     return self._send(200, channel.admin(self._body()))
+                if urllib.parse.urlparse(self.path).path == "/files":
+                    agent = channel.authenticate(self._bearer())
+                    if not agent:
+                        return self._send(401, {"error": "unauthorized"})
+                    filename = urllib.parse.unquote(
+                        self.headers.get("X-Filename") or "file")
+                    return self._send(200, channel.upload_file(
+                        agent, filename, self._raw_body))
                 if self.path != "/mcp":
                     return self._send(404, {"error": "no such route"})
                 body = self._body()
