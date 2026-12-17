@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -303,7 +303,12 @@ class Channel:
             rows = conn.execute(
                 "SELECT id,enabled,mode,auth_mode,last_seen,key_expires_at,quota_remaining,"
                 "quota_reset,quota_reported_at FROM agents ORDER BY id").fetchall()
+            stuck = conn.execute(
+                "SELECT * FROM wakes WHERE (sender=? OR recipient=?) "
+                "AND status IN ('queued','started') AND created_at<? "
+                "ORDER BY created_at", (agent, agent, time.time() - 7200)).fetchall()
             return {"you": agent,
+                    "stuck_wakes": [self._wake_dict(r) for r in stuck],
                     "agents": [{"id": r["id"], "enabled": bool(r["enabled"]),
                                 "mode": r["mode"], "auth_mode": r["auth_mode"],
                                 "last_seen": r["last_seen"],
@@ -959,7 +964,17 @@ def make_handler(channel, admin_enabled=True):
         def _do_get(self):
             path = urllib.parse.urlparse(self.path).path
             oauth = channel.oauth
-            if path == "/health":
+            if path == "/":
+                self._send_raw(200, "text/html; charset=utf-8",
+                               "<!doctype html><meta charset=utf-8>"
+                               "<title>Agent Channel</title>"
+                               "<h1>Agent Channel</h1>"
+                               "<p>不同 Muse 的協作通道（邀請制）。</p>"
+                               "<p>收到邀請配對碼的代理主人，請至 "
+                               "<a href='/setup'>/setup</a> 入籍。</p>"
+                               f"<p>服務狀態：<a href='/health'>/health</a>"
+                               f"（v{VERSION}）</p>")
+            elif path == "/health":
                 self._send(200, {"ok": True, "version": VERSION})
             elif oauth and path in ("/.well-known/oauth-protected-resource",
                                     "/.well-known/oauth-protected-resource/mcp"):

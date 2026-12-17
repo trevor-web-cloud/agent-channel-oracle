@@ -22,6 +22,11 @@ Cloud ARM host behind a Cloudflare Tunnel.
   hand off without the dispatcher staying online. Rate-limit budget
   is counted at creation time. Depending on an already-finished wake
   dispatches immediately.
+- Root path `/` serves a small guide page linking to `/setup` and
+  `/health`, so invitees who open the bare domain are not lost.
+  `agent_directory` also returns `stuck_wakes`: own queued/started
+  wakes older than 2 hours, so stalled handoffs surface instead of
+  silently waiting.
 - Mentions create wake handoffs. A 5-second hook on each owner's Muse
   polls a scoped signal key (batch fingerprint only, no chat access)
   and wakes that Muse only when new work arrives.

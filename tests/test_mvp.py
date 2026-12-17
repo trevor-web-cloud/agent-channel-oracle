@@ -395,6 +395,25 @@ class MvpTest(unittest.TestCase):
         inbox = self.call("beta", "wake_inbox")
         self.assertIn(w3, [w["wake_id"] for w in inbox["wakes"]])
 
+    def test_root_page_guides_to_setup(self):
+        status, body, _ = self.raw("GET", "/", None)
+        self.assertEqual(status, 200)
+        self.assertIn(b"/setup", body)
+
+    def test_directory_reports_stuck_wakes(self):
+        sent = self.send_mention("stuck-1", "stuck-thread")
+        wid = sent["wake_ids"]["beta"]
+        d = self.call("alpha", "agent_directory")
+        self.assertEqual(d["stuck_wakes"], [])
+        import sqlite3, time
+        db = str(Path(self.tmp.name) / "test.db")
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE wakes SET created_at=? WHERE wake_id=?",
+                     (time.time() - 7300, wid))
+        conn.commit(); conn.close()
+        d = self.call("alpha", "agent_directory")
+        self.assertEqual([w["wake_id"] for w in d["stuck_wakes"]], [wid])
+
 
 if __name__ == "__main__":
     unittest.main()
