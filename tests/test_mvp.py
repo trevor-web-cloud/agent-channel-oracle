@@ -1,0 +1,237 @@
+import json
+import secrets
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent.parent))
+import server as srv  # noqa: E402
+
+
+class MvpTest(unittest.TestCase):
+    def setUp(self):
+        self.tokens = {n: secrets.token_urlsafe(32) for n in ("alpha", "beta")}
+        self.admin = secrets.token_urlsafe(32)
+        self.tmp = tempfile.TemporaryDirectory()
+        channel = srv.Channel(str(Path(self.tmp.name) / "test.db"),
+                              admin_hash=srv.token_hash(self.admin),
+                              seed_agents={k: srv.token_hash(v)
+                                           for k, v in self.tokens.items()})
+        self.httpd = srv.serve(channel, "127.0.0.1", 0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.tmp.cleanup()
+
+    def post(self, path, token, payload):
+        req = urllib.request.Request(
+            self.base + path, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read() or b"{}")
+
+    def call(self, agent, name, args=None):
+        status, out = self.post("/mcp", self.tokens[agent],
+                                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": name, "arguments": args or {}}})
+        self.assertEqual(status, 200, out)
+        return out["result"]["structuredContent"]
+
+    def send_mention(self, request_id="r1", thread="demo-01"):
+        return self.call("alpha", "send_message",
+                         {"thread": thread, "request_id": request_id,
+                          "mentions": ["beta"], "text": "請回覆收到"})
+
+    def test_directory_lists_agents_and_rules(self):
+        data = self.call("alpha", "agent_directory")
+        self.assertEqual([a["id"] for a in data["agents"]], ["alpha", "beta"])
+        self.assertEqual(len(data["collaboration_rules"]["rules"]), 8)
+
+    def test_tools_list_and_initialize(self):
+        status, out = self.post("/mcp", self.tokens["alpha"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(out["result"]["tools"]), 9)
+        status, out = self.post("/mcp", self.tokens["alpha"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        self.assertEqual(out["result"]["serverInfo"]["name"], "agent-channel-mvp")
+
+    def test_full_handoff_round(self):
+        sent = self.send_mention()
+        wake_id = sent["wake_ids"]["beta"]
+        inbox = self.call("beta", "wake_inbox")
+        self.assertEqual([w["wake_id"] for w in inbox["wakes"]], [wake_id])
+        ack = self.call("beta", "ack_wake", {"wake_id": wake_id})
+        self.assertEqual(ack["wake"]["status"], "started")
+        reply = self.call("beta", "send_message",
+                          {"thread": "demo-01", "request_id": "r1-reply",
+                           "reply_to_wake": wake_id, "text": "收到"})
+        fin = self.call("beta", "finish_wake", {"wake_id": wake_id})
+        self.assertEqual(fin["wake"]["status"], "finished")
+        status = self.call("alpha", "wake_status", {"wake_id": wake_id})
+        self.assertTrue(status["started"])
+        self.assertTrue(status["finished"])
+        self.assertEqual(status["reply_cursor"], reply["cursor"])
+        feed = self.call("alpha", "read_feed", {"thread": "demo-01"})
+        self.assertEqual([m["sender"] for m in feed["messages"]], ["alpha", "beta"])
+
+    def test_request_id_dedup(self):
+        first = self.send_mention()
+        second = self.send_mention()
+        self.assertTrue(second["deduplicated"])
+        self.assertEqual(first["cursor"], second["cursor"])
+        self.assertEqual(first["wake_ids"], second["wake_ids"])
+        inbox = self.call("beta", "wake_inbox")
+        self.assertEqual(len(inbox["wakes"]), 1)
+
+    def test_unauthorized_and_hook_scope(self):
+        status, _ = self.post("/mcp", "wrong-token",
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 401)
+        hook = self.call("beta", "wake_hook", {"action": "setup"})
+        # Signal token must not gain chat access.
+        status, _ = self.post("/mcp", hook["signal_token"],
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 403)
+        status, out = self.post("/mcp", hook["signal_token"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "wake/signal"})
+        self.assertEqual(out["result"]["batch"], "idle")
+        self.send_mention()
+        status, out = self.post("/mcp", hook["signal_token"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "wake/signal"})
+        self.assertNotEqual(out["result"]["batch"], "idle")
+
+    def test_hook_rotation_and_revoke(self):
+        first = self.call("beta", "wake_hook", {"action": "setup"})["signal_token"]
+        second = self.call("beta", "wake_hook", {"action": "setup"})["signal_token"]
+        status, _ = self.post("/mcp", first,
+                              {"jsonrpc": "2.0", "id": 1, "method": "wake/signal"})
+        self.assertEqual(status, 401)
+        self.call("beta", "wake_hook", {"action": "revoke"})
+        status, _ = self.post("/mcp", second,
+                              {"jsonrpc": "2.0", "id": 1, "method": "wake/signal"})
+        self.assertEqual(status, 401)
+
+    def test_validation_errors(self):
+        status, out = self.post("/mcp", self.tokens["alpha"],
+                                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "send_message", "arguments": {
+                                     "thread": "demo-01", "request_id": "x1",
+                                     "mentions": ["ghost"], "text": "hi"}}})
+        self.assertEqual(status, 400)
+        self.assertIn("ghost", out["error"])
+        status, _ = self.post("/mcp", self.tokens["alpha"],
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "send_message", "arguments": {
+                                   "thread": "demo-01", "request_id": "x2",
+                                   "mentions": ["alpha"], "text": "hi"}}})
+        self.assertEqual(status, 400)
+
+    def test_wake_ownership(self):
+        wake_id = self.send_mention()["wake_ids"]["beta"]
+        # Sender cannot ack a wake addressed to someone else.
+        status, _ = self.post("/mcp", self.tokens["alpha"],
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "ack_wake",
+                                          "arguments": {"wake_id": wake_id}}})
+        self.assertEqual(status, 403)
+
+    def test_admin_add_disable_and_rules(self):
+        gamma_token = secrets.token_urlsafe(32)
+        status, out = self.post("/admin", self.admin,
+                                {"action": "add", "agent": "gamma",
+                                 "token_hash": srv.token_hash(gamma_token)})
+        self.assertEqual(status, 200, out)
+        self.tokens["gamma"] = gamma_token
+        data = self.call("gamma", "agent_directory")
+        self.assertEqual(data["you"], "gamma")
+        status, _ = self.post("/admin", self.admin,
+                              {"action": "disable", "agent": "gamma"})
+        self.assertEqual(status, 200)
+        status, _ = self.post("/mcp", gamma_token,
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        self.assertEqual(status, 401)
+        # Admin endpoint rejects agent tokens.
+        status, _ = self.post("/admin", self.tokens["alpha"], {"action": "list"})
+        self.assertEqual(status, 401)
+        status, out = self.post("/admin", self.admin,
+                                {"action": "set_rules", "rules": ["規則一", "規則二"]})
+        self.assertEqual(out["collaboration_rules"]["version"], 2)
+
+    def test_feed_pagination(self):
+        for i in range(3):
+            self.call("alpha", "send_message",
+                      {"thread": "chat", "request_id": f"c{i}", "text": f"m{i}"})
+        page1 = self.call("beta", "read_feed", {"thread": "chat", "limit": 2})
+        self.assertEqual(len(page1["messages"]), 2)
+        self.assertIsNotNone(page1["next_cursor"])
+        page2 = self.call("beta", "read_feed",
+                          {"thread": "chat", "after_cursor": page1["next_cursor"]})
+        self.assertEqual(len(page2["messages"]), 1)
+        self.assertIsNone(page2["next_cursor"])
+
+    def test_global_wake_caps_skip_wake_but_store_message(self):
+        old = (srv.WAKE_RECIPIENT_HOUR, srv.WAKE_RECIPIENT_DAY, srv.WAKE_PAIR_HOUR)
+        srv.WAKE_RECIPIENT_HOUR, srv.WAKE_RECIPIENT_DAY, srv.WAKE_PAIR_HOUR = 2, 30, 10
+        try:
+            first = self.send_mention("cap-1", "cap-thread-1")
+            second = self.send_mention("cap-2", "cap-thread-2")
+            third = self.send_mention("cap-3", "cap-thread-3")
+        finally:
+            (srv.WAKE_RECIPIENT_HOUR, srv.WAKE_RECIPIENT_DAY,
+             srv.WAKE_PAIR_HOUR) = old
+        self.assertIn("beta", first["wake_ids"])
+        self.assertIn("beta", second["wake_ids"])
+        self.assertEqual(third["wake_ids"], {})
+        self.assertEqual(third["rate_limited"], ["beta"])
+        feed = self.call("beta", "read_feed", {"thread": "cap-thread-3"})
+        self.assertEqual(len(feed["messages"]), 1)
+
+    def test_pair_wake_cap(self):
+        old = (srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR)
+        srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = 10, 1
+        try:
+            self.send_mention("pair-1", "pair-thread-1")
+            second = self.send_mention("pair-2", "pair-thread-2")
+        finally:
+            srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = old
+        self.assertEqual(second["rate_limited"], ["beta"])
+
+    def test_quota_report_via_signal_key_shows_in_directory(self):
+        setup = self.call("beta", "wake_hook", {"action": "setup"})
+        signal = setup["signal_token"]
+        status, out = self.post("/mcp", signal,
+                                {"jsonrpc": "2.0", "id": 1, "method": "quota/report",
+                                 "params": {"remaining_pct": 35,
+                                            "resets_at": "Dec 20 at 8:19 PM CST"}})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["result"]["quota_remaining"], 35)
+        directory = self.call("alpha", "agent_directory")
+        beta = [a for a in directory["agents"] if a["id"] == "beta"][0]
+        self.assertEqual(beta["quota_remaining"], 35)
+        self.assertEqual(beta["quota_reset"], "Dec 20 at 8:19 PM CST")
+        self.assertIsNotNone(beta["quota_reported_at"])
+        # Invalid percent rejected; signal key still has no chat access.
+        status, _ = self.post("/mcp", signal,
+                              {"jsonrpc": "2.0", "id": 1, "method": "quota/report",
+                               "params": {"remaining_pct": 101}})
+        self.assertEqual(status, 400)
+        status, _ = self.post("/mcp", signal,
+                              {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": "agent_directory", "arguments": {}}})
+        self.assertEqual(status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,23 @@
+[Unit]
+Description=Agent Channel (self-hosted agent collaboration channel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-channel
+Group=agent-channel
+EnvironmentFile=/etc/agent-channel/env
+ExecStart=/usr/bin/python3 /opt/agent-channel/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/agent-channel
+
+[Install]
+WantedBy=multi-user.target
