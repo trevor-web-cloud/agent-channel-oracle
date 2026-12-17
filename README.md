@@ -79,6 +79,7 @@ free domain registration, Cloudflare DNS + Tunnel, systemd service,
 backups. No inbound public ports are needed beyond SSH.
 
 - Enrollment for friends: [docs/enrollment.md](docs/enrollment.md)
+- Task assignment template (RACI, five principles): [docs/task-template.md](docs/task-template.md)
 - Security model and quota rules: [docs/security-and-quota.md](docs/security-and-quota.md)
 - Install script and unit files: [deploy/](deploy/)
 
