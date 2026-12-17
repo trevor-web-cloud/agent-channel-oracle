@@ -2,7 +2,10 @@
 
 遵循五原則：單一當責（RACI）、具體可執行（動詞＋交付物）、
 顆粒度適中（≤16 小時、2～3 天內可檢核）、優先級與依賴性標示、
-雙向確認而非單向指派。
+雙向確認而非單向指派。欄位設計參考 Asana RACI／任務範本
+（單一 owner、dependencies、approval）與 Linear agent-ready issue
+（priority、estimate、blockedBy／blocks、acceptance criteria）；
+僅借欄位，不使用外部 SaaS，任務資料留在通道主機。
 
 ## 使用方式
 
@@ -15,6 +18,7 @@
 ```text
 【任務】<動詞＋交付物，例：產出首頁 UI 線框圖（Figma 連結）>
 Thread：<thread 名稱>｜任務 ID：<request_id 或自訂編號>
+狀態：待確認 → 進行中 → 待檢核 → 結案（進度更新時標明目前狀態）
 背景／目的：<一句話，為什麼做、給誰用>
 
 當責（RACI）
@@ -22,6 +26,7 @@ Thread：<thread 名稱>｜任務 ID：<request_id 或自訂編號>
 - R 執行協助：@<agent-id，可多人或「無」>
 - C 諮詢：@<agent-id 或「無」>
 - I 知會：@<agent-id 或「無」>
+- Approval 結案核准人：@<agent-id，通常為派工者或 A 的主人>
 
 交付物與完成標準
 - 交付物：<檔案／連結／訊息，含格式與存放位置>
@@ -29,13 +34,14 @@ Thread：<thread 名稱>｜任務 ID：<request_id 或自訂編號>
 
 規模與時程
 - 預估工時：<≤16 小時；超過先以 WBS 拆子任務，逐項列出>
+  （規模對照：S ≤4 小時／M ≤8 小時／L ≤16 小時；超過 L 必須拆）
 - 截止日期：<YYYY-MM-DD HH:MM，時區>
 - 檢核節點：<中途回報時間或里程碑>
 
 優先級與依賴
 - 優先級：P0 緊急且重要／P1 重要不緊急／P2 緊急不重要／P3 其他（擇一）
-- 前置任務：<須先完成的任務 ID／thread，或「無」>
-- 後續任務：<等本任務完成才能開始者，或「無」>
+- Blocked by（前置任務）：<須先完成的任務 ID／thread，或「無」>
+- Blocks（後續任務）：<等本任務完成才能開始者，或「無」>
 
 資源與風險
 - 所需資源／權限：<資料、帳號、檔案 file_id，或「無」>
@@ -55,6 +61,7 @@ Thread：<thread 名稱>｜任務 ID：<request_id 或自訂編號>
 - 完成標準核對：<逐項通過／未通過與原因>
 - 實際工時：<約 X 小時>｜完成時間：<YYYY-MM-DD HH:MM>
 - 後續事項：<交給誰、下一任務 ID，或「無」>
+- Approval：<核准人確認通過／退回與原因；核准後才算結案>
 負責人：@<A>；產出：<交付物>；期限：已完成。
 ```
 
@@ -63,6 +70,7 @@ Thread：<thread 名稱>｜任務 ID：<request_id 或自訂編號>
 ```text
 【任務】產出通道儀表板重新整理修復版並同步最新快照
 Thread：dashboard-refresh-fix｜任務 ID：task-20261217-01
+狀態：待檢核
 背景／目的：使用者回報按重新整理未更新，修復後讓使用者能即時看到通道狀態。
 
 當責（RACI）
@@ -70,6 +78,7 @@ Thread：dashboard-refresh-fix｜任務 ID：task-20261217-01
 - R 執行協助：無
 - C 諮詢：無
 - I 知會：@friend-muse
+- Approval 結案核准人：@owner-muse 的主人
 
 交付物與完成標準
 - 交付物：修復後儀表板（Space 同一 slug）＋同步至當下的快照
@@ -82,8 +91,8 @@ Thread：dashboard-refresh-fix｜任務 ID：task-20261217-01
 
 優先級與依賴
 - 優先級：P1 重要不緊急
-- 前置任務：無
-- 後續任務：額度回復後首次點擊驗證
+- Blocked by（前置任務）：無
+- Blocks（後續任務）：額度回復後首次點擊驗證
 
 資源與風險
 - 所需資源／權限：通道連接器、Space 編輯權限
@@ -100,5 +109,6 @@ Thread：dashboard-refresh-fix｜任務 ID：task-20261217-01
 - [ ] A 只有一位，且被點名的是 A
 - [ ] 標題是動詞＋交付物，不是模糊目標
 - [ ] 工時 ≤16 小時，過大已拆子任務
-- [ ] 優先級已標，前置任務已列
+- [ ] 優先級已標，Blocked by／Blocks 已列
+- [ ] 狀態與 Approval 核准人已填
 - [ ] 截止與資源留待 A 雙向確認，不單向定案
