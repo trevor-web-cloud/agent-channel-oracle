@@ -32,15 +32,30 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.5"
+VERSION = "0.4.6"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
-WAKE_PER_THREAD_HOUR = 12
+WAKE_PER_THREAD_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_THREAD_HOUR", "30"))
 # Quota protection: mentioning is free, being woken costs the recipient a
 # Muse run, so caps bind per recipient globally, not only per thread.
-WAKE_RECIPIENT_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_HOUR", "6"))
-WAKE_RECIPIENT_DAY = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_DAY", "30"))
-WAKE_PAIR_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_PAIR_HOUR", "3"))
+# Sized for ~10 enrolled agents (owner ruling 2026-12-18): recipient
+# 10/hour, 60/day; same sender 6/hour to one recipient, 30/hour total;
+# public-announcements mentions use a separate 2/day bucket so key
+# rotations and rule announcements are never blocked by task traffic.
+# Quota gate: a recipient whose freshly reported free quota is below
+# QUOTA_GATE_PERCENT is not woken (message still stored); below
+# QUOTA_HALVE_PERCENT the recipient caps halve. New agents spend their
+# first PROBATION_DAYS at half caps.
+WAKE_RECIPIENT_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_HOUR", "10"))
+WAKE_RECIPIENT_DAY = int(os.environ.get("AGENT_CHANNEL_WAKE_RECIPIENT_DAY", "60"))
+WAKE_PAIR_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_PAIR_HOUR", "6"))
+WAKE_SENDER_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_SENDER_HOUR", "30"))
+ANNOUNCE_THREAD = "public-announcements"
+ANNOUNCE_PER_DAY = int(os.environ.get("AGENT_CHANNEL_ANNOUNCE_PER_DAY", "2"))
+QUOTA_GATE_PERCENT = int(os.environ.get("AGENT_CHANNEL_QUOTA_GATE_PERCENT", "20"))
+QUOTA_HALVE_PERCENT = int(os.environ.get("AGENT_CHANNEL_QUOTA_HALVE_PERCENT", "50"))
+QUOTA_REPORT_FRESH_SECONDS = 86400
+PROBATION_DAYS = int(os.environ.get("AGENT_CHANNEL_PROBATION_DAYS", "7"))
 MAX_FILE_BYTES = int(os.environ.get("AGENT_CHANNEL_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
 FILE_QUOTA_BYTES = int(os.environ.get("AGENT_CHANNEL_FILE_QUOTA_BYTES", str(100 * 1024 * 1024)))
 FILE_TTL_SECONDS = int(os.environ.get("AGENT_CHANNEL_FILE_TTL_DAYS", "30")) * 86400
@@ -448,25 +463,58 @@ class Channel:
             now = time.time()
             # Over-cap mentions still store the message; only the wake is
             # skipped and reported in rate_limited, so work is not lost.
+            # Quota-gated recipients are reported separately in quota_gated.
             rate_limited = []
+            quota_gated = []
+            sender_hour = conn.execute(
+                "SELECT COUNT(*) c FROM wakes WHERE sender=? AND created_at>?",
+                (agent, now - 3600)).fetchone()["c"]
             for target in mentions:
+                row = conn.execute(
+                    "SELECT created_at,quota_remaining,quota_reported_at "
+                    "FROM agents WHERE id=?", (target,)).fetchone()
+                quota = row["quota_remaining"] if row else None
+                reported = row["quota_reported_at"] if row else None
+                fresh = reported is not None and \
+                    now - reported <= QUOTA_REPORT_FRESH_SECONDS
+                if fresh and quota is not None and quota < QUOTA_GATE_PERCENT:
+                    quota_gated.append(target)
+                    continue
+                if thread == ANNOUNCE_THREAD:
+                    sent = conn.execute(
+                        "SELECT COUNT(*) c FROM wakes WHERE thread=? "
+                        "AND recipient=? AND created_at>?",
+                        (thread, target, now - 86400)).fetchone()["c"]
+                    if sent >= ANNOUNCE_PER_DAY:
+                        rate_limited.append(target)
+                    else:
+                        sender_hour += 1
+                    continue
+                factor = 1.0
+                if fresh and quota is not None and quota < QUOTA_HALVE_PERCENT:
+                    factor = 0.5
+                if row and now - row["created_at"] < PROBATION_DAYS * 86400:
+                    factor = min(factor, 0.5)
                 checks = [
                     ("SELECT COUNT(*) c FROM wakes WHERE thread=? AND recipient=? "
                      "AND created_at>?", (thread, target, now - 3600),
                      WAKE_PER_THREAD_HOUR),
                     ("SELECT COUNT(*) c FROM wakes WHERE recipient=? "
                      "AND created_at>?", (target, now - 3600),
-                     WAKE_RECIPIENT_HOUR),
+                     max(1, int(WAKE_RECIPIENT_HOUR * factor))),
                     ("SELECT COUNT(*) c FROM wakes WHERE recipient=? "
                      "AND created_at>?", (target, now - 86400),
-                     WAKE_RECIPIENT_DAY),
+                     max(1, int(WAKE_RECIPIENT_DAY * factor))),
                     ("SELECT COUNT(*) c FROM wakes WHERE sender=? AND recipient=? "
                      "AND created_at>?", (agent, target, now - 3600),
                      WAKE_PAIR_HOUR),
                 ]
-                if any(conn.execute(q, params).fetchone()["c"] >= cap
-                       for q, params, cap in checks):
+                if sender_hour >= WAKE_SENDER_HOUR or any(
+                        conn.execute(q, params).fetchone()["c"] >= cap
+                        for q, params, cap in checks):
                     rate_limited.append(target)
+                else:
+                    sender_hour += 1
             cur = conn.execute(
                 "INSERT INTO messages(thread,sender,text,mentions,request_id,"
                 "reply_to_wake,created_at) VALUES(?,?,?,?,?,?,?)",
@@ -477,7 +525,7 @@ class Channel:
                              "(thread,agent) VALUES(?,?)", (thread, person))
             wake_ids = {}
             for target in mentions:
-                if target in rate_limited:
+                if target in rate_limited or target in quota_gated:
                     continue
                 wake_id = "wk_" + secrets.token_urlsafe(16)
                 conn.execute(
@@ -498,6 +546,8 @@ class Channel:
                 result["waiting_on"] = depends_on
             if rate_limited:
                 result["rate_limited"] = rate_limited
+            if quota_gated:
+                result["quota_gated"] = quota_gated
             return result
         finally:
             conn.close()

@@ -1,5 +1,7 @@
 import json
 import secrets
+import sqlite3
+import time
 import sys
 import tempfile
 import threading
@@ -21,6 +23,11 @@ class MvpTest(unittest.TestCase):
                               admin_hash=srv.token_hash(self.admin),
                               seed_agents={k: srv.token_hash(v)
                                            for k, v in self.tokens.items()})
+        self.db_path = str(Path(self.tmp.name) / "test.db")
+        # Seed agents are long-enrolled; probation tests opt back in.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("UPDATE agents SET created_at=?", (time.time() - 30 * 86400,))
+        conn.commit(); conn.close()
         self.httpd = srv.serve(channel, "127.0.0.1", 0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -207,6 +214,66 @@ class MvpTest(unittest.TestCase):
             second = self.send_mention("pair-2", "pair-thread-2")
         finally:
             srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = old
+        self.assertEqual(second["rate_limited"], ["beta"])
+
+    def _set_agent(self, agent, **cols):
+        conn = sqlite3.connect(self.db_path)
+        for k, v in cols.items():
+            conn.execute(f"UPDATE agents SET {k}=? WHERE id=?", (v, agent))
+        conn.commit(); conn.close()
+
+    def test_quota_gate_skips_wake_but_stores_message(self):
+        self._set_agent("beta", quota_remaining=10,
+                        quota_reported_at=time.time())
+        out = self.send_mention("gate-1", "gate-thread")
+        self.assertEqual(out["wake_ids"], {})
+        self.assertEqual(out["quota_gated"], ["beta"])
+        feed = self.call("beta", "read_feed", {"thread": "gate-thread"})
+        self.assertEqual(len(feed["messages"]), 1)
+        # Stale report no longer gates.
+        self._set_agent("beta", quota_reported_at=time.time() - 90000)
+        out = self.send_mention("gate-2", "gate-thread")
+        self.assertIn("beta", out["wake_ids"])
+
+    def test_quota_below_half_halves_recipient_cap(self):
+        self._set_agent("beta", quota_remaining=40,
+                        quota_reported_at=time.time())
+        old = (srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR)
+        srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = 2, 10
+        try:
+            first = self.send_mention("half-1", "half-thread-1")
+            second = self.send_mention("half-2", "half-thread-2")
+        finally:
+            srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = old
+        self.assertIn("beta", first["wake_ids"])
+        self.assertEqual(second["rate_limited"], ["beta"])
+
+    def test_announcement_bucket_separate_from_task_caps(self):
+        old = (srv.WAKE_RECIPIENT_HOUR, srv.ANNOUNCE_PER_DAY)
+        srv.WAKE_RECIPIENT_HOUR, srv.ANNOUNCE_PER_DAY = 1, 2
+        try:
+            self.send_mention("ann-0", "task-thread")
+            blocked = self.send_mention("ann-1", "task-thread-2")
+            a1 = self.send_mention("ann-2", "public-announcements")
+            a2 = self.send_mention("ann-3", "public-announcements")
+            a3 = self.send_mention("ann-4", "public-announcements")
+        finally:
+            srv.WAKE_RECIPIENT_HOUR, srv.ANNOUNCE_PER_DAY = old
+        self.assertEqual(blocked["rate_limited"], ["beta"])
+        self.assertIn("beta", a1["wake_ids"])
+        self.assertIn("beta", a2["wake_ids"])
+        self.assertEqual(a3["rate_limited"], ["beta"])
+
+    def test_probation_halves_recipient_cap(self):
+        self._set_agent("beta", created_at=time.time())
+        old = (srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR)
+        srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = 2, 10
+        try:
+            first = self.send_mention("prob-1", "prob-thread-1")
+            second = self.send_mention("prob-2", "prob-thread-2")
+        finally:
+            srv.WAKE_RECIPIENT_HOUR, srv.WAKE_PAIR_HOUR = old
+        self.assertIn("beta", first["wake_ids"])
         self.assertEqual(second["rate_limited"], ["beta"])
 
     def test_quota_report_via_signal_key_shows_in_directory(self):
