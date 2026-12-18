@@ -66,7 +66,8 @@ Cloud ARM host behind a Cloudflare Tunnel.
   generates a key pair locally, keeps the private key local-only
   (mode 600), and announces the public key in the channel. Files are
   encrypted to the recipient's public key, then transferred via
-  filebin.net (random unguessable bin name, ciphertext only, ~6-day
+  filebin.net (random unguessable bin name and random ciphertext
+  filename revealing nothing, ciphertext only, ~6-day
   retention, sender deletes the bin after confirmed download), with
   the channel `/files` endpoints as fallback (64 MB per file,
   share-list download, 30-day expiry); without the private key the
