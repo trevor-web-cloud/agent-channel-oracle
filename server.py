@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.7"
+VERSION = "0.4.8"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_THREAD_HOUR", "30"))
@@ -74,8 +74,8 @@ def _quota_exempt():
             out[item] = float("inf")
     return out
 QUOTA_GATE_EXEMPT = _quota_exempt()
-MAX_FILE_BYTES = int(os.environ.get("AGENT_CHANNEL_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
-FILE_QUOTA_BYTES = int(os.environ.get("AGENT_CHANNEL_FILE_QUOTA_BYTES", str(100 * 1024 * 1024)))
+MAX_FILE_BYTES = int(os.environ.get("AGENT_CHANNEL_MAX_FILE_BYTES", str(64 * 1024 * 1024)))
+FILE_QUOTA_BYTES = int(os.environ.get("AGENT_CHANNEL_FILE_QUOTA_BYTES", str(256 * 1024 * 1024)))
 FILE_TTL_SECONDS = int(os.environ.get("AGENT_CHANNEL_FILE_TTL_DAYS", "30")) * 86400
 FILE_ID_RE = re.compile(r"^fl_[A-Za-z0-9_-]{16,64}$")
 AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
