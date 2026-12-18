@@ -22,6 +22,9 @@ Cloud ARM host behind a Cloudflare Tunnel.
   hand off without the dispatcher staying online. Rate-limit budget
   is counted at creation time. Depending on an already-finished wake
   dispatches immediately.
+- Overdue retransmission reminder: a queued/started wake older than
+  2 hours or past its `due_at` gets one reminder message in its
+  thread (no mention, no new wake, no quota spent).
 - Invite pairing codes accept a selectable TTL
   (`expires_in_secs`, 5 minutes to 7 days, default 30 minutes).
   `send_message` accepts `eta_hours` (0.1..720) setting `due_at` on

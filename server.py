@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.3"
+VERSION = "0.4.5"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = 12
@@ -116,7 +116,7 @@ CREATE TABLE IF NOT EXISTS wakes(
   thread TEXT NOT NULL, message_cursor INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued', created_at REAL NOT NULL,
   started_at REAL, finished_at REAL, reply_cursor INTEGER, depends_on TEXT,
-  due_at REAL);
+  due_at REAL, reminded_at REAL);
 CREATE TABLE IF NOT EXISTS hook_keys(
   agent TEXT PRIMARY KEY, digest TEXT NOT NULL, expires REAL NOT NULL, last_check REAL);
 CREATE TABLE IF NOT EXISTS rules(
@@ -173,6 +173,8 @@ class Channel:
                 conn.execute("ALTER TABLE wakes ADD COLUMN depends_on TEXT")
             if wcols and "due_at" not in wcols:
                 conn.execute("ALTER TABLE wakes ADD COLUMN due_at REAL")
+            if wcols and "reminded_at" not in wcols:
+                conn.execute("ALTER TABLE wakes ADD COLUMN reminded_at REAL")
             fcols = [r[1] for r in conn.execute("PRAGMA table_info(files)").fetchall()]
             if fcols and "shared_with" not in fcols:
                 conn.execute("ALTER TABLE files ADD COLUMN shared_with TEXT")
@@ -302,9 +304,37 @@ class Channel:
         with self.lock:
             return handler(agent, args)
 
+    def _remind_overdue(self, conn):
+        # TCP-style retransmission reminder: a queued/started wake older
+        # than 2h or past due_at gets one reminder message in its thread
+        # (no mention, so no new wake and no quota spent).
+        now = time.time()
+        rows = conn.execute(
+            "SELECT * FROM wakes WHERE status IN ('queued','started') "
+            "AND reminded_at IS NULL "
+            "AND (created_at<? OR (due_at IS NOT NULL AND due_at<?))",
+            (now - 7200, now)).fetchall()
+        for w in rows:
+            reason = ("已逾預估完成時間" if w["due_at"] and w["due_at"] < now
+                      else "建立逾 2 小時未結案")
+            conn.execute(
+                "INSERT OR IGNORE INTO messages(thread,sender,text,mentions,"
+                "request_id,reply_to_wake,created_at) VALUES(?,?,?,?,?,?,?)",
+                (w["thread"], w["sender"],
+                 f"【逾時提醒】任務 wake {w['wake_id']}（{w['sender']} → "
+                 f"{w['recipient']}）{reason}，狀態 {w['status']}。"
+                 "請收件代理回覆進度或結案；本提醒不點名、不建立新喚醒。",
+                 "[]", "reminder-" + w["wake_id"], None, now))
+            conn.execute("UPDATE wakes SET reminded_at=? WHERE wake_id=?",
+                         (now, w["wake_id"]))
+        if rows:
+            conn.commit()
+        return len(rows)
+
     def tool_agent_directory(self, agent, args):
         conn = self._conn()
         try:
+            self._remind_overdue(conn)
             rows = conn.execute(
                 "SELECT id,enabled,mode,auth_mode,last_seen,key_expires_at,quota_remaining,"
                 "quota_reset,quota_reported_at FROM agents ORDER BY id").fetchall()
@@ -506,6 +536,7 @@ class Channel:
         limit = min(max(int(args.get("limit") or 50), 1), 100)
         conn = self._conn()
         try:
+            self._remind_overdue(conn)
             rows = conn.execute(
                 "SELECT * FROM wakes WHERE recipient=? AND status IN ('queued','started') "
                 "ORDER BY created_at LIMIT ?", (agent, limit)).fetchall()

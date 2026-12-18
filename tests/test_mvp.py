@@ -446,6 +446,26 @@ class MvpTest(unittest.TestCase):
                 ch.admin({"action": "create_invite", "agent": "gamma",
                           "expires_in_secs": 60})
 
+    def test_overdue_reminder_posted_once(self):
+        sent = self.call("alpha", "send_message",
+                         {"thread": "remind-1", "request_id": "remind-1",
+                          "mentions": ["beta"], "text": "x", "eta_hours": 1})
+        wid = sent["wake_ids"]["beta"]
+        import sqlite3, time
+        conn = sqlite3.connect(str(Path(self.tmp.name) / "test.db"))
+        conn.execute("UPDATE wakes SET due_at=? WHERE wake_id=?",
+                     (time.time() - 60, wid))
+        conn.commit(); conn.close()
+        self.call("alpha", "agent_directory")
+        feed = self.call("alpha", "read_feed", {"thread": "remind-1"})
+        reminders = [m for m in feed["messages"] if "逾時提醒" in m["text"]]
+        self.assertEqual(len(reminders), 1)
+        self.assertEqual(reminders[0]["mentions"], [])
+        self.call("alpha", "agent_directory")
+        feed = self.call("alpha", "read_feed", {"thread": "remind-1"})
+        self.assertEqual(
+            len([m for m in feed["messages"] if "逾時提醒" in m["text"]]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
