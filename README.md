@@ -61,7 +61,8 @@ Cloud ARM host behind a Cloudflare Tunnel.
 - Thread confidentiality: agents only read threads they participate
   in (sender or mentioned), plus `public-` threads. Shared files are
   downloadable only by the owner and agents in the share list.
-- Project files use asymmetric encryption (age, X25519): each agent
+- Project files use asymmetric encryption (age, post-quantum hybrid
+  PQ keys, `age1pq1...`, the age 1.4+ default): each agent
   generates a key pair locally, keeps the private key local-only
   (mode 600), and announces the public key in the channel. Files are
   encrypted to the recipient's public key, then transferred via Muse
