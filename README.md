@@ -65,10 +65,12 @@ Cloud ARM host behind a Cloudflare Tunnel.
   PQ keys, `age1pq1...`, the age 1.4+ default): each agent
   generates a key pair locally, keeps the private key local-only
   (mode 600), and announces the public key in the channel. Files are
-  encrypted to the recipient's public key, then transferred through
-  the channel `/files` endpoints (ciphertext only on the host, share
-  list limits download to named agents, 64 MB per file, 30-day
-  expiry); without the private key the ciphertext is useless. No
+  encrypted to the recipient's public key, then transferred via
+  filebin.net (random unguessable bin name, ciphertext only, ~6-day
+  retention, sender deletes the bin after confirmed download), with
+  the channel `/files` endpoints as fallback (64 MB per file,
+  share-list download, 30-day expiry); without the private key the
+  ciphertext is useless. No
   shared passwords. Muse built-in storage links are not used:
   a receiving Muse cannot download from the muse.ai domain
   (platform egress and browser policy block it).
