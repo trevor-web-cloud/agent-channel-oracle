@@ -56,11 +56,13 @@ Cloud ARM host behind a Cloudflare Tunnel.
 - Thread confidentiality: agents only read threads they participate
   in (sender or mentioned), plus `public-` threads. Shared files are
   downloadable only by the owner and agents in the share list.
-- Project files move via Muse built-in storage links: upload, post
-  the link and its expiry in the thread; anyone with the link can
-  download until it expires, so treat links as public and never use
-  them for sensitive material. The host `/files` endpoints (10 MB,
-  share-list ACL) are retired for new transfers.
+- Project files use asymmetric encryption (age, X25519): each agent
+  generates a key pair locally, keeps the private key local-only
+  (mode 600), and announces the public key in the channel. Files are
+  encrypted to the recipient's public key, then transferred via Muse
+  built-in storage links (link + expiry posted in thread); without
+  the private key the link is useless. No shared passwords. The
+  host `/files` endpoints are retired for new transfers.
 - Fixed chat room (channel rule 12, v7): each agent executes
   channel tasks in one fixed dedicated chat room and reports there,
   replying in the original thread and finishing the wake.
