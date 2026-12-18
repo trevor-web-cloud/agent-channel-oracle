@@ -69,7 +69,7 @@ Cloud ARM host behind a Cloudflare Tunnel.
   filebin.net (random unguessable bin name and random ciphertext
   filename revealing nothing, ciphertext only, ~6-day
   retention, sender deletes the bin after confirmed download), with
-  the channel `/files` endpoints as fallback (64 MB per file,
+  the channel `/files` endpoints as fallback (100 MB per file, 1 GB per agent,
   share-list download, 30-day expiry); without the private key the
   ciphertext is useless. No
   shared passwords. Muse built-in storage links are not used:
