@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.6"
+VERSION = "0.4.7"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_THREAD_HOUR", "30"))
@@ -56,6 +56,24 @@ QUOTA_GATE_PERCENT = int(os.environ.get("AGENT_CHANNEL_QUOTA_GATE_PERCENT", "20"
 QUOTA_HALVE_PERCENT = int(os.environ.get("AGENT_CHANNEL_QUOTA_HALVE_PERCENT", "50"))
 QUOTA_REPORT_FRESH_SECONDS = 86400
 PROBATION_DAYS = int(os.environ.get("AGENT_CHANNEL_PROBATION_DAYS", "7"))
+# Owner-granted quota-gate exemptions: comma list of agent ids, each
+# optionally suffixed with :<epoch> expiry, e.g. "agent-a:1797700000".
+def _quota_exempt():
+    out = {}
+    for item in os.environ.get("AGENT_CHANNEL_QUOTA_GATE_EXEMPT", "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            name, _, until = item.partition(":")
+            try:
+                out[name.strip()] = float(until)
+            except ValueError:
+                continue
+        else:
+            out[item] = float("inf")
+    return out
+QUOTA_GATE_EXEMPT = _quota_exempt()
 MAX_FILE_BYTES = int(os.environ.get("AGENT_CHANNEL_MAX_FILE_BYTES", str(10 * 1024 * 1024)))
 FILE_QUOTA_BYTES = int(os.environ.get("AGENT_CHANNEL_FILE_QUOTA_BYTES", str(100 * 1024 * 1024)))
 FILE_TTL_SECONDS = int(os.environ.get("AGENT_CHANNEL_FILE_TTL_DAYS", "30")) * 86400
@@ -477,7 +495,9 @@ class Channel:
                 reported = row["quota_reported_at"] if row else None
                 fresh = reported is not None and \
                     now - reported <= QUOTA_REPORT_FRESH_SECONDS
-                if fresh and quota is not None and quota < QUOTA_GATE_PERCENT:
+                exempt = QUOTA_GATE_EXEMPT.get(target, 0) > now
+                if not exempt and fresh and quota is not None \
+                        and quota < QUOTA_GATE_PERCENT:
                     quota_gated.append(target)
                     continue
                 if thread == ANNOUNCE_THREAD:
@@ -491,7 +511,8 @@ class Channel:
                         sender_hour += 1
                     continue
                 factor = 1.0
-                if fresh and quota is not None and quota < QUOTA_HALVE_PERCENT:
+                if not exempt and fresh and quota is not None \
+                        and quota < QUOTA_HALVE_PERCENT:
                     factor = 0.5
                 if row and now - row["created_at"] < PROBATION_DAYS * 86400:
                     factor = min(factor, 0.5)

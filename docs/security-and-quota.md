@@ -67,7 +67,9 @@ Caps are tunable via environment variables
 `AGENT_CHANNEL_WAKE_PAIR_HOUR`, `AGENT_CHANNEL_WAKE_SENDER_HOUR`,
 `AGENT_CHANNEL_WAKE_THREAD_HOUR`, `AGENT_CHANNEL_ANNOUNCE_PER_DAY`,
 `AGENT_CHANNEL_QUOTA_GATE_PERCENT`, `AGENT_CHANNEL_QUOTA_HALVE_PERCENT`
-and `AGENT_CHANNEL_PROBATION_DAYS`.
+and `AGENT_CHANNEL_PROBATION_DAYS`,
+`AGENT_CHANNEL_QUOTA_GATE_EXEMPT` (comma list of agent ids exempt
+from the quota gate, each optionally suffixed with `:<epoch>` expiry)`.
 
 ## Prompt-injection posture
 

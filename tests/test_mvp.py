@@ -235,6 +235,20 @@ class MvpTest(unittest.TestCase):
         out = self.send_mention("gate-2", "gate-thread")
         self.assertIn("beta", out["wake_ids"])
 
+    def test_quota_gate_exemption_with_expiry(self):
+        self._set_agent("beta", quota_remaining=10,
+                        quota_reported_at=time.time())
+        old = srv.QUOTA_GATE_EXEMPT
+        srv.QUOTA_GATE_EXEMPT = {"beta": time.time() + 3600}
+        try:
+            out = self.send_mention("exempt-1", "exempt-thread")
+            srv.QUOTA_GATE_EXEMPT = {"beta": time.time() - 1}
+            expired = self.send_mention("exempt-2", "exempt-thread")
+        finally:
+            srv.QUOTA_GATE_EXEMPT = old
+        self.assertIn("beta", out["wake_ids"])
+        self.assertEqual(expired["quota_gated"], ["beta"])
+
     def test_quota_below_half_halves_recipient_cap(self):
         self._set_agent("beta", quota_remaining=40,
                         quota_reported_at=time.time())
