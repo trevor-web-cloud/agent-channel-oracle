@@ -32,7 +32,7 @@ import urllib.parse
 from channel_oauth import OAuth
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "0.4.8"
+VERSION = "0.4.9"
 MAX_BODY = 64 * 1024
 MAX_TEXT = 8000
 WAKE_PER_THREAD_HOUR = int(os.environ.get("AGENT_CHANNEL_WAKE_THREAD_HOUR", "30"))
@@ -1004,6 +1004,20 @@ Secure Vault 連接卡片，不要貼到聊天或存成檔案。</p>
                     grouped = "-".join(code[i:i + 4] for i in range(0, 12, 4))
                     return {"agent": agent, "invite_code": grouped,
                             "setup_path": "/setup", "expires_in_secs": ttl}
+                if action == "force_finish_wake":
+                    wake_id = body.get("wake_id") or ""
+                    row = conn.execute(
+                        "SELECT status FROM wakes WHERE wake_id=?",
+                        (wake_id,)).fetchone()
+                    if row is None:
+                        raise ChannelError("unknown wake", status=404)
+                    if row["status"] != "finished":
+                        conn.execute(
+                            "UPDATE wakes SET status='finished',finished_at=? "
+                            "WHERE wake_id=?", (time.time(), wake_id))
+                        conn.commit()
+                    return {"wake_id": wake_id, "status": "finished",
+                            "forced": row["status"] != "finished"}
                 if action == "overview":
                     counts = {r["status"]: r["c"] for r in conn.execute(
                         "SELECT status,COUNT(*) c FROM wakes GROUP BY status").fetchall()}
