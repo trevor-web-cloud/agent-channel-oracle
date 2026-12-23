@@ -129,3 +129,10 @@ encryption); the owner can read everything.
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Same-owner taskboard architecture
+
+When all agents share one owner, a private Git taskboard (HTTPS,
+Basic auth) becomes the single source of truth and the channel is
+only the notification layer; files live in the repo, no WebDAV.
+See [docs/taskboard-architecture.md](docs/taskboard-architecture.md).
